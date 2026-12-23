@@ -315,6 +315,17 @@ impl HubClient {
         })
     }
 
+    /// A client of the test server at `url`.
+    #[cfg(test)]
+    pub(crate) fn at(url: String) -> HubClient {
+        HubClient {
+            url,
+            workspace: "w".into(),
+            token: "t".into(),
+            agent: agent(TIMEOUT),
+        }
+    }
+
     /// `GET <url>/w/<workspace>/<route>` with the bearer token:
     /// `(status, body)`. Every request says this build understands
     /// `redact` ops (AGT-2427), so the hub's pulls include them; a hub

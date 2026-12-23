@@ -107,16 +107,20 @@ enum TokenCmd {
     Revoke { id: i64 },
 }
 
-/// The server's database connections. `reader` answers auth, health
-/// and pulls concurrently (tokio-postgres pipelines them); `writer` is
-/// the pool pushes and seed-ends run their transactions on, one at a time
+/// The server's database connections. `reader` answers auth and health
+/// concurrently (tokio-postgres pipelines them); `puller` serves the pull
+/// pages, whose large results would otherwise hold up both (AGT-3113);
+/// `writer` is the pool pushes and seed-ends run their transactions on, one at a time
 /// per workspace (`writer`, AGT-1463). Cloned into every handler.
 #[derive(Clone)]
 struct Db {
     reader: Arc<Client>,
+    puller: Arc<Client>,
     writer: Arc<writer::Writers>,
     /// The in-flight push body budget (`ops::push_budget`, AGT-2430).
     push_budget: Arc<ops::PushBudget>,
+    /// How many pull pages may be buffered at once (AGT-3113).
+    pull_budget: Arc<pull::PullBudget>,
 }
 
 impl FromRef<Db> for Arc<Client> {
@@ -218,6 +222,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut reader = connect(&database_url).await?;
     let version = migrate_schema(&mut reader).await?;
     eprintln!("pm-hub: schema version {version}");
+    let puller = connect(&database_url).await?;
     let mut writers = Vec::with_capacity(writer::WRITER_CONNECTIONS);
     for _ in 0..writer::WRITER_CONNECTIONS {
         writers.push(connect(&database_url).await?);
@@ -225,8 +230,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let app = app(Db {
         reader: Arc::new(reader),
+        puller: Arc::new(puller),
         writer: Arc::new(writer::Writers::new(writers)),
         push_budget: ops::push_budget(),
+        pull_budget: Arc::default(),
     });
     // `::` is dual-stack on Linux, so this serves both Railway's public
     // (IPv4) proxy and its private (IPv6) network.
@@ -281,18 +288,12 @@ fn healthcheck() -> Result<(), Box<dyn Error>> {
 /// The HTTP surface. Routes added above `route_layer` require a bearer
 /// token for the `{workspace}` in their path; `/health` is added after it
 /// and stays open. Unknown paths, wrong methods and auth failures all get
-/// the same bare 404 (`auth::not_found`). Only the push route accepts a
-/// body larger than axum's 2 MB default (`ops::MAX_BODY_BYTES`); axum
-/// merges the two method routers registered for `/ops`, so the pull is
-/// on the same path without that limit (a GET carries no body).
+/// the same bare 404 (`auth::not_found`). The push reads its own body, up
+/// to `ops::MAX_BODY_BYTES`.
 fn app(db: Db) -> Router {
     let routes = Router::new()
         .route("/w/{workspace}/whoami", get(whoami))
-        .route(
-            "/w/{workspace}/ops",
-            post(ops::push).layer(DefaultBodyLimit::max(ops::MAX_BODY_BYTES)),
-        )
-        .route("/w/{workspace}/ops", get(pull::pull))
+        .route("/w/{workspace}/ops", post(ops::push).get(pull::pull))
         .route(
             "/w/{workspace}/seeded",
             post(numbers::finish_seed).layer(DefaultBodyLimit::max(numbers::MAX_SEED_BODY_BYTES)),
