@@ -19,7 +19,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::Context;
 use pm_core::Ticket;
@@ -784,10 +783,8 @@ fn markdown(
 }
 
 fn git_head(root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--short", "HEAD"])
+    let out = super::vault::vault_git(root)
+        .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .ok()?;
     out.status

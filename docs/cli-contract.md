@@ -1277,8 +1277,10 @@ Flags: `--dry-run` (read and plan everything, print the report, write
 nothing), `--map-state <VAULT=STATE[+archive][+hold]>` (repeatable,
 AGT-1518; see **Vault states** below), `--recover <PATH=REV>` (repeatable: read a vault file that lost
 its frontmatter from `git show REV:PATH` instead, appending whatever
-comment entries the working-tree file still holds; AGT-806's `82a9982` is
-built in), `--report <FILE>` (AGT-1348: after the import — or, with
+comment entries the working-tree file still holds; AGT-806's commit is
+built in; prefer a full 40-character sha: an abbreviated one that a branch
+or tag of the same name shadows is refused, exit `1`; git runs in the vault
+with fetching disabled, so a missing object is an error, AGT-3115), `--report <FILE>` (AGT-1348: after the import — or, with
 `--dry-run`, against whatever an earlier run left in the store — write a
 markdown parity report to `FILE`: every source ticket file is parsed with
 the importer's parser, the imported ticket is rendered back as

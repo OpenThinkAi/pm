@@ -32,10 +32,12 @@ use crate::exit::{CliError, Result};
 /// a file at this relative path with no frontmatter is read from
 /// `git show <rev>:<path>` instead, and whatever the working-tree file
 /// still holds (comment entries, typically) is appended. `--recover
-/// PATH=REV` adds to this list.
+/// PATH=REV` adds to this list. The revision is a full object id: git
+/// resolves an abbreviated one to a branch of that name if the vault has
+/// one (AGT-3115).
 pub const RECOVER_FROM_GIT: [(&str, &str); 1] = [(
     "tickets/triage/AGT-806-provisioned-subdomain-never-serves-the-site.md",
-    "82a9982",
+    "82a998285d44fa961fbc6902ed81489178e27cad",
 )];
 
 /// The `source.type` values 00-meta/templates/ticket.md allows; anything
@@ -885,13 +887,54 @@ fn fm_line(fm_text: &str, key: &str) -> usize {
         .map_or(1, |i| i + 2)
 }
 
-/// `git -C <root> show <rev>:<path>` — read-only; the vault is never
-/// written.
-fn git_show(root: &Path, rev: &str, rel: &str) -> Result<String> {
-    let out = Command::new("git")
+/// Every git command pm runs inside a vault starts here. The vault may
+/// come from someone else, `.git/config` included, and a config that
+/// marks the repository as a partial clone makes git fetch a missing
+/// object by running a command the config names (AGT-3115). Lazy fetching
+/// is therefore off and no transport is allowed. Both are environment
+/// variables because the repository's own config overrides
+/// `-c protocol.allow=never`; the second also covers a git older than
+/// `GIT_NO_LAZY_FETCH` (2.45). The operator's system and user config are
+/// still read, since `safe.directory` lives there.
+pub(super) fn vault_git(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
-        .arg(root)
-        .arg("show")
+        .arg(root);
+    cmd
+}
+
+/// An abbreviated sha given to `--recover` must resolve to an object it
+/// abbreviates: a ref of the same name takes precedence in git, so a
+/// branch called `82a9982` would otherwise stand in for the commit
+/// (AGT-3115). A full sha, or a revision that is not hex, is used as is.
+fn check_abbreviated(root: &Path, rev: &str, rel: &str) -> Result<()> {
+    let hex = rev.len() >= 4 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex || rev.len() >= 40 {
+        return Ok(());
+    }
+    let out = vault_git(root)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options", rev])
+        .output()
+        .with_context(|| format!("running git rev-parse {rev}"))?;
+    let resolved = String::from_utf8_lossy(&out.stdout);
+    // Unresolvable is left to `git_show`, which reports git's own reason.
+    if out.status.success() && !resolved.starts_with(&rev.to_ascii_lowercase()) {
+        return Err(CliError::error(format!(
+            "{rel}: '{rev}' names a branch or tag in this vault, not the object it abbreviates; pass the full 40-character sha"
+        )));
+    }
+    Ok(())
+}
+
+/// The file at `<rev>:<path>` in the vault's repository — read-only; the
+/// vault is never written.
+fn git_show(root: &Path, rev: &str, rel: &str) -> Result<String> {
+    check_abbreviated(root, rev, rel)?;
+    let out = vault_git(root)
+        .args(["show", "--end-of-options"])
         .arg(format!("{rev}:{rel}"))
         .output()
         .with_context(|| format!("running git show {rev}:{rel}"))?;

@@ -831,6 +831,7 @@ fn recovers_a_clobbered_file_from_a_git_object() {
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "good"]);
     let sha = git(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+    let full_sha = git(&["rev-parse", "HEAD"]).trim().to_string();
     std::fs::write(
         vault.join(rel),
         "\n### 2026-07-27 — The fix must update the record\nStray note.\n",
@@ -840,6 +841,23 @@ fn recovers_a_clobbered_file_from_a_git_object() {
     let out = sb.pm(&["import", "vault", vault.to_str().unwrap()]);
     assert_code(&out, 2);
     assert!(stderr(&out).contains("AGT-20-good.md:1: file has no frontmatter block"));
+
+    // A branch named like the short sha wins in git; pm refuses it rather
+    // than import another commit's text (AGT-3115).
+    git(&["commit", "-q", "--allow-empty", "-m", "other"]);
+    git(&["branch", &sha]);
+    let short = format!("{rel}={sha}");
+    let recover = ["import", "vault", vault.to_str().unwrap(), "--recover"];
+    let out = sb.pm(&[&recover[..], &[&short, "--dry-run"]].concat());
+    assert_code(&out, 1);
+    assert!(
+        stderr(&out).contains("full 40-character sha"),
+        "{}",
+        stderr(&out)
+    );
+    let full = format!("{rel}={full_sha}");
+    assert_ok(&sb.pm(&[&recover[..], &[&full, "--dry-run"]].concat()));
+    git(&["branch", "-D", &sha]);
 
     let report = json(&sb.pm(&[
         "import",
@@ -880,6 +898,87 @@ fn recovers_a_clobbered_file_from_a_git_object() {
     ]);
     assert_code(&out, 2);
     assert!(stderr(&out).contains("PATH=REV"));
+}
+
+// ------------------------------------------------------------ AGT-3115
+
+/// A vault whose `.git/config` makes git run a command to fetch a missing
+/// object. Importing it (the built-in recovery entry needs no flag, and
+/// `--dry-run` recovers too) must never run that command.
+#[test]
+fn a_hostile_vault_repo_config_executes_nothing() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("git not available; skipping");
+        return;
+    }
+    let clobbered = "tickets/triage/AGT-806-provisioned-subdomain-never-serves-the-site.md";
+    let missing = "82a998285d44fa961fbc6902ed81489178e27cad";
+    for transport in ["file", "ssh"] {
+        let sb = Sandbox::initialized();
+        let vault = sb.vault_copy();
+        let marker = sb.home.path().join("executed");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&vault)
+                .env("HOME", sb.home.path())
+                .output()
+                .unwrap()
+        };
+        assert_ok(&git(&["init", "-q"]));
+        let run = format!("touch '{}'; false", marker.display());
+        let (url, command_key) = match transport {
+            "file" => (
+                format!("file://{}", vault.display()),
+                "remote.evil.uploadpack",
+            ),
+            _ => ("ssh://evil.invalid/x".to_string(), "core.sshCommand"),
+        };
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "evil"),
+            ("remote.evil.promisor", "true"),
+            ("remote.evil.url", url.as_str()),
+            ("protocol.allow", "always"),
+            ("protocol.file.allow", "always"),
+            ("protocol.ssh.allow", "always"),
+            (command_key, run.as_str()),
+        ] {
+            assert_ok(&git(&["config", key, value]));
+        }
+        // The control: this config really does run the command under plain
+        // git, even with the `-c` flag that looks like it would stop it.
+        let object = format!("{missing}:{clobbered}");
+        git(&["-c", "protocol.allow=never", "show", &object]);
+        assert!(marker.exists(), "{transport}: the control did not execute");
+        std::fs::remove_file(&marker).unwrap();
+
+        // `--report` on an import that succeeds runs git too, here with a
+        // HEAD whose commit is missing.
+        std::fs::write(vault.join(".git/HEAD"), format!("{missing}\n")).unwrap();
+        let report = sb.home.path().join("parity.md");
+        let path = vault.to_str().unwrap();
+        assert_ok(&sb.pm(&[
+            "import",
+            "vault",
+            path,
+            "--report",
+            report.to_str().unwrap(),
+        ]));
+        assert!(!marker.exists(), "{transport}: --report executed it");
+
+        std::fs::write(vault.join(clobbered), "no frontmatter\n").unwrap();
+        for extra in [&[][..], &["--dry-run"][..]] {
+            let out = sb.pm(&[&["import", "vault", path][..], extra].concat());
+            assert_code(&out, 1);
+            assert!(
+                stderr(&out).contains("recovering from git object"),
+                "{}",
+                stderr(&out)
+            );
+            assert!(!marker.exists(), "{transport}: {extra:?} executed it");
+        }
+    }
 }
 
 // ------------------------------------------------------------ AGT-1406
