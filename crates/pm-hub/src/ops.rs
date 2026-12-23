@@ -770,7 +770,8 @@ fn parse_op(index: usize, raw: &RawValue, now_ms: u64) -> Result<Parsed<'_>, Pus
         (Payload::TicketCreate(_), _) => Role::Create,
         (_, Some(n)) => {
             op.check_number().map_err(|e| invalid(e.to_string()))?;
-            Role::Number(i64::try_from(n).map_err(|e| invalid(format!("number {n}: {e}")))?)
+            // In range, so it fits.
+            Role::Number(n as i64)
         }
         _ => Role::Other,
     };

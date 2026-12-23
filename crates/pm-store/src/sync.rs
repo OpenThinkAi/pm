@@ -407,11 +407,12 @@ impl Store {
     ///   [`MAX_PARK_RETRIES`] retries is refused, and so is one still
     ///   parked once the hub log has moved [`PARK_HORIZON_SEQS`] past it
     ///   (AGT-2457);
-    /// - **refused** — it can never apply: an unsafe id, a stamp or
-    ///   ticket number out of range, an oversized `body.edit`, a duplicate `project.create`, a
-    ///   document or ticket id already in use, a number already taken, an
-    ///   update that does not decode. Recorded with its reason in
-    ///   `sync_quarantine` for `pm doctor`, and never retried.
+    /// - **refused** — it can never apply: an unsafe id, a stamp or ticket
+    ///   number out of range, an oversized `body.edit`, a duplicate
+    ///   `project.create`, a document or ticket id already in use, a
+    ///   number already taken, an update that does not decode. Recorded
+    ///   with its reason in `sync_quarantine` for `pm doctor`, and never
+    ///   retried.
     ///
     /// **Convergence.** Every replica must end in the same state whatever
     /// it quarantines. That holds because what happens to an op is a pure

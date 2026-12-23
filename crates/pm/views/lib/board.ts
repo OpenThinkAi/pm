@@ -151,6 +151,17 @@ export function localDate(now: Date = new Date()): string {
 }
 
 /**
+ * Whether `s` is a calendar date written `YYYY-MM-DD`, as pm-core's
+ * `parse_date` reads it. A synced value may be anything (AGT-3120).
+ */
+export function isDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const at = new Date(`${s}T00:00:00Z`);
+  // An impossible day is invalid, or rolls over into the next month.
+  return !Number.isNaN(at.getTime()) && at.toISOString().slice(0, 10) === s;
+}
+
+/**
  * The card's markers: held (with the reason), parked (while the park is
  * active — `forever`, or `until` not yet past, as pm-core's
  * `Parked::is_active` reads it), and each gate label it carries.
@@ -160,9 +171,7 @@ export function markers(t: Ticket, gateLabels: string[], today: string): Marker[
   if (t.hold) {
     out.push({ kind: "held", text: "held", title: `held by ${t.hold.by}: ${t.hold.reason}` });
   }
-  // A synced value that is no date parks nothing (AGT-3120).
-  const dated = t.parked !== null && /^\d{4}-\d{2}-\d{2}$/.test(t.parked.until);
-  if (t.parked && (t.parked.until === "forever" || (dated && t.parked.until >= today))) {
+  if (t.parked && (t.parked.until === "forever" || (isDate(t.parked.until) && t.parked.until >= today))) {
     const until = t.parked.until === "forever" ? "indefinitely" : `until ${t.parked.until}`;
     out.push({ kind: "parked", text: "parked", title: `parked ${until}` });
   }

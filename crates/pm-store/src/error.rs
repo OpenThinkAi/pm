@@ -139,9 +139,10 @@ pub enum StoreError {
     /// (AGT-1467) — refused on every ingest path, like the hub's push.
     #[error(transparent)]
     OpTooLarge(#[from] pm_core::OpTooLarge),
-    /// A `field.set number` out of range, or an allocator with no number
-    /// left to give (AGT-3120, [`pm_core::Op::check_number`]) — refused on
-    /// every ingest path, like the hub's push.
+    /// A `field.set number` out of range (AGT-3120,
+    /// [`pm_core::Op::check_number`]) — refused on every ingest path, like
+    /// the hub's push. Also what the allocator's own op gets once no number
+    /// is left.
     #[error(transparent)]
     InvalidNumber(#[from] pm_core::NumberError),
     /// A local op setting `not_before` or `parked` to something that is not

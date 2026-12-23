@@ -126,7 +126,9 @@ test("markers: held with its reason, active parks only, gate labels", () => {
   // A park that ran out is no longer shown; `forever` always is.
   assert.deepEqual(markers(ticket({ parked: { until: "2026-09-29" } }), [], "2026-09-30"), []);
   assert.equal(markers(ticket({ parked: { until: "2026-09-30" } }), [], "2026-09-30").length, 1);
-  assert.deepEqual(markers(ticket({ parked: { until: "Forever" } }), [], "2026-09-30"), []);
+  for (const until of ["Forever", "~", "9999-99-99", "2026-13-01", "2027-02-29"]) {
+    assert.deepEqual(markers(ticket({ parked: { until } }), [], "2026-09-30"), [], until);
+  }
   assert.match(markers(ticket({ parked: { until: "forever" } }), [], "2026-09-30")[0].title, /indefinitely/);
   assert.deepEqual(markers(ticket(), ["manual"], "2026-09-30"), []);
 });
