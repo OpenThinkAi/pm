@@ -976,6 +976,14 @@ enum Attempt {
     Refused(StoreError),
 }
 
+/// The content `sync_quarantine.op` keeps for `op`: as the log would hold
+/// it, so redacted when a `redact` already names it (AGT-3107). A redact
+/// that lands later rewrites the row instead (`crate::redact`).
+fn quarantine_text(tx: &Transaction<'_>, op: &Op) -> Result<String> {
+    let kept = crate::redact::effective(tx, op)?;
+    Ok(serde_json::to_string(&*kept).expect("an op serializes"))
+}
+
 /// The pull's apply loop (AGT-1467): each op in order, parking what waits
 /// on a dependency and retrying it when something that could supply it
 /// lands. Orders are hub seqs ([`Mode::Quarantine`]) or batch positions
@@ -1187,7 +1195,7 @@ impl<'a, 'c> Engine<'a, 'c> {
                     wake.column(),
                     e.to_string(),
                     now_ms() as i64,
-                    serde_json::to_string(op).expect("an op serializes"),
+                    quarantine_text(self.tx, op)?,
                 ],
             )?;
         } else {
@@ -1241,7 +1249,7 @@ impl<'a, 'c> Engine<'a, 'c> {
         let content = if pruned {
             String::new()
         } else {
-            serde_json::to_string(op).expect("an op serializes")
+            quarantine_text(self.tx, op)?
         };
         self.tx.execute(
             "INSERT INTO sync_quarantine

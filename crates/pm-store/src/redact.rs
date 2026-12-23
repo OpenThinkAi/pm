@@ -16,10 +16,11 @@
 //!   code that produced the rows in the first place, so `pm doctor` stays
 //!   clean.
 //! - **The sync quarantine.** A target parked or refused there has its
-//!   kept content redacted too.
+//!   kept content redacted too, whichever of the two arrives first
+//!   (AGT-3107).
 //!
 //! A redact folds into no view itself and `pm doctor`'s replay skips it;
-//! the replay re-applies every redact to the log first
+//! the replay re-applies every redact to the log and the quarantine first
 //! ([`reapply_all`]), so a log holding a target's original text shows up
 //! as unhealthy rather than silently persisting.
 //!
@@ -111,8 +112,9 @@ fn rewrite_targets(tx: &Transaction<'_>, redact: &Op) -> Result<usize> {
 }
 
 /// Redacts the kept content of each target parked or refused in
-/// `sync_quarantine` (a pruned row keeps none).
-fn rewrite_quarantined(tx: &Transaction<'_>, redact: &Op) -> Result<()> {
+/// `sync_quarantine` (a pruned row keeps none); returns how many changed.
+fn rewrite_quarantined(tx: &Transaction<'_>, redact: &Op) -> Result<usize> {
+    let mut changed = 0;
     for target in targets(redact) {
         let kept: Option<String> = tx
             .query_row(
@@ -124,17 +126,20 @@ fn rewrite_quarantined(tx: &Transaction<'_>, redact: &Op) -> Result<()> {
         let Some(text) = kept else { continue };
         let op: Op = serde_json::from_str(&text)
             .map_err(|e| StoreError::corrupt("sync_quarantine.op")(&e))?;
-        if let Some(blank) = op.redacted() {
-            tx.execute(
-                "UPDATE sync_quarantine SET op = ?1 WHERE op_id = ?2",
-                params![
-                    serde_json::to_string(&blank).expect("an op serializes"),
-                    target.to_string()
-                ],
-            )?;
+        let Some(blank) = op.redacted() else { continue };
+        if blank == op {
+            continue;
         }
+        tx.execute(
+            "UPDATE sync_quarantine SET op = ?1 WHERE op_id = ?2",
+            params![
+                serde_json::to_string(&blank).expect("an op serializes"),
+                target.to_string()
+            ],
+        )?;
+        changed += 1;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Refolds every row derived from `entity`'s ops: a ticket (an entity with
@@ -191,13 +196,15 @@ fn rebuild_entity(tx: &Transaction<'_>, entity: Ulid) -> Result<Option<Ticket>> 
     Ok(None)
 }
 
-/// Re-applies every `redact` in the log to its targets' payloads, without
-/// refolding anything (`pm doctor`'s replay refolds everything next);
+/// Re-applies every `redact` in the log to its targets' payloads, in the
+/// log and in the sync quarantine (where a build before AGT-3107 kept the
+/// original of a target that arrived after its redact), without refolding anything (`pm doctor`'s replay refolds everything next);
 /// returns how many payloads still held text they should not have.
 pub(crate) fn reapply_all(tx: &Transaction<'_>) -> Result<usize> {
     let mut changed = 0;
     for (_, redact) in read_ops(tx, "WHERE kind = 'redact'", [])? {
         changed += rewrite_targets(tx, &redact)?;
+        changed += rewrite_quarantined(tx, &redact)?;
     }
     Ok(changed)
 }

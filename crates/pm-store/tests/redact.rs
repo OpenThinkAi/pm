@@ -9,7 +9,7 @@ use pm_core::{
     ActorId, Body, Hlc, Hold, Op, Payload, Priority, Project, ProjectStatus, REDACTED, State,
     StateCategory, Workspace,
 };
-use pm_store::{Store, StoreError};
+use pm_store::{PARK_HORIZON_SEQS, QuarantineStatus, Store, StoreError};
 use rusqlite::Connection;
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -529,4 +529,88 @@ fn a_parked_target_is_redacted_in_the_quarantine() {
     assert_eq!(store.comments(t.id).unwrap()[0].body, REDACTED);
     assert!(store.quarantine().unwrap().is_empty());
     assert!(store.doctor().unwrap().is_healthy());
+}
+
+/// AGT-3107: the redact is already in the log when its target arrives and
+/// is parked, and later refused. The quarantine never holds the text.
+#[test]
+fn a_target_quarantined_after_its_redact_is_kept_redacted() {
+    let log = log_head();
+    let t = secret_ticket();
+    let comment = t.ops[2].clone();
+    let refused_edit = op(
+        t.id,
+        1_010,
+        "laptop",
+        Payload::TicketCreate(TicketCreate {
+            title: format!("second create {SECRET}"),
+            state: "no-such-state".into(),
+            priority: Priority::High,
+            project: None,
+            repo: None,
+            source: None,
+            ext: Default::default(),
+        }),
+    );
+    let (dir, mut store) = replica(&log);
+    let mut ops: Vec<Op> = log
+        .config
+        .iter()
+        .filter(|o| o.entity != log.design_doc)
+        .cloned()
+        .collect();
+    ops.push(redact(t.id, 2_000, &[&comment, &refused_edit]));
+    ops.push(comment.clone());
+    ops.push(refused_edit);
+    let n = ops.len() as i64;
+    store.apply_pulled_page(&seqd(&ops), n).unwrap();
+    let held = store.quarantine().unwrap();
+    assert!(
+        held.iter()
+            .any(|q| q.op_id == comment.op_id && q.status == QuarantineStatus::Parked),
+        "{held:?}"
+    );
+    assert_eq!(held.len(), 2, "{held:?}");
+    let db = dir.path().join("pm.sqlite");
+    assert!(!all_text(&db).contains(SECRET), "{}", all_text(&db));
+
+    // Refused once the hub log has moved past the horizon.
+    let far = n + PARK_HORIZON_SEQS + 10;
+    let late = op(
+        log.ws,
+        3_000,
+        "matt",
+        Payload::ActorUpsert(pm_core::op::ActorUpsert {
+            id: ActorId::new("later"),
+            kind: pm_core::ActorKind::Human,
+        }),
+    );
+    store.apply_pulled_page(&[(far, late)], far).unwrap();
+    let held = store.quarantine().unwrap();
+    assert!(
+        held.iter()
+            .any(|q| q.op_id == comment.op_id && q.status == QuarantineStatus::Refused),
+        "{held:?}"
+    );
+    assert!(!all_text(&db).contains(SECRET), "{}", all_text(&db));
+
+    // A row an older build wrote with the original text is reported by
+    // `pm doctor` and erased by a rebuild.
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE sync_quarantine SET op = ?1 WHERE op_id = ?2",
+        rusqlite::params![
+            serde_json::to_string(&comment).unwrap(),
+            comment.op_id.to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(all_text(&db).contains(SECRET));
+    let report = store.doctor().unwrap();
+    assert_eq!(report.unredacted, 1);
+    assert!(!report.is_healthy());
+    store.rebuild().unwrap();
+    assert_eq!(store.doctor().unwrap().unredacted, 0);
+    assert!(!all_text(&db).contains(SECRET), "{}", all_text(&db));
 }

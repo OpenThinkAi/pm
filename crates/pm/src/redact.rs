@@ -14,6 +14,7 @@
 
 use pm_core::op::Redact;
 use pm_core::{MAX_REDACT_TARGETS, Op, Payload};
+use pm_store::Store;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -138,29 +139,53 @@ pub fn ticket(ctx: &Ctx<'_>, reference: &str, sel: &Selection) -> Result<()> {
     Ok(())
 }
 
-pub fn project_doc(ctx: &Ctx<'_>, project: &str, doc: Option<&str>) -> Result<()> {
+/// `pm project redact`. A deleted project's documents stay in the log, so
+/// they can still be erased (AGT-3119): `project` means the live project
+/// when there is one, else every deleted project of that id; `deleted`
+/// picks the deleted ones even though the id is in use again.
+pub fn project_doc(ctx: &Ctx<'_>, project: &str, doc: Option<&str>, deleted: bool) -> Result<()> {
     let actor = ctx.actor()?;
     let (mut store, _ws) = ctx.open()?;
-    store
-        .project(project)?
-        .ok_or_else(|| CliError::not_found(format!("no project '{project}'")))?;
-    let (doc_id, name) = match doc {
-        None => (store.design_doc_id(project)?, "design".to_string()),
-        Some(name) => (store.named_doc_id(project, name)?, name.to_string()),
+    let live = store.project(project)?.is_some();
+    if !live && !store.is_deleted_project(project)? {
+        return Err(CliError::not_found(format!("no project '{project}'")));
+    }
+    if deleted && !store.is_deleted_project(project)? {
+        return Err(CliError::not_found(format!(
+            "no deleted project '{project}'"
+        )));
+    }
+    let name = doc.unwrap_or("design");
+    let doc_ids: Vec<Ulid> = if live && !deleted {
+        let id = match doc {
+            None => store.design_doc_id(project)?,
+            Some(name) => store.named_doc_id(project, name)?,
+        };
+        id.into_iter().collect()
+    } else {
+        store
+            .deleted_project_docs(project)?
+            .into_iter()
+            .filter(|(n, _)| n.as_deref() == doc)
+            .map(|(_, id)| id)
+            .collect()
     };
-    let doc_id = doc_id.ok_or_else(|| {
-        CliError::not_found(format!("project '{project}' has no document '{name}'"))
-    })?;
-    let ops = store.ops(doc_id)?;
-    let edits: Vec<Ulid> = ops
-        .iter()
-        .filter(|o| matches!(o.payload, Payload::BodyEdit(_)))
-        .map(|o| o.op_id)
-        .collect();
-    let fresh = still_readable(&ops, &edits);
-    warn_foreign_authors(&ops, &fresh, &actor);
-    let mut stamper = Stamper::new(&store, actor)?;
-    let redacts = redact_ops(&mut stamper, doc_id, &fresh);
+    if doc_ids.is_empty() {
+        let which = if live && !deleted { "" } else { "deleted " };
+        return Err(CliError::not_found(format!(
+            "{which}project '{project}' has no document '{name}'"
+        )));
+    }
+    let mut stamper = Stamper::new(&store, actor.clone())?;
+    let mut redacts = Vec::new();
+    let mut erased = 0;
+    for doc_id in doc_ids {
+        let ops = store.ops(doc_id)?;
+        let fresh = readable_edits(&ops);
+        warn_foreign_authors(&ops, &fresh, &actor);
+        redacts.extend(redact_ops(&mut stamper, doc_id, &fresh));
+        erased += fresh.len();
+    }
     if !redacts.is_empty() {
         store.commit_batch(&redacts, &[])?;
         store.scrub_wal()?;
@@ -170,13 +195,50 @@ pub fn project_doc(ctx: &Ctx<'_>, project: &str, doc: Option<&str>) -> Result<()
             "schema": SCHEMA,
             "project": project,
             "doc": name,
-            "redacted": fresh.len(),
+            "redacted": erased,
         });
         print_json(&out);
     } else {
-        report(&format!("{project} {name}"), fresh.len());
+        report(&format!("{project} {name}"), erased);
+    }
+    if live && !deleted {
+        warn_deleted_text(&store, project, " --deleted")?;
     }
     Ok(())
+}
+
+/// Says on stderr which documents of deleted projects called `project`
+/// still have text in the log, and how to erase it; nothing when none do.
+/// `flag` is what the command needs to reach them.
+pub fn warn_deleted_text(store: &Store, project: &str, flag: &str) -> Result<()> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, doc_id) in store.deleted_project_docs(project)? {
+        let name = name.unwrap_or_else(|| "design".to_string());
+        if !names.contains(&name) && !readable_edits(&store.ops(doc_id)?).is_empty() {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        let project = crate::text::inline(project);
+        let names: Vec<String> = names.iter().map(|n| crate::text::inline(n)).collect();
+        eprintln!(
+            "pm: deleting a project does not erase its documents; text remains in the log for: \
+             {}. Erase it with `pm project redact {project}{flag}` (the design doc) or \
+             `pm project redact {project}{flag} --doc <NAME>`",
+            names.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// A document's edits whose text is still there.
+fn readable_edits(ops: &[Op]) -> Vec<Ulid> {
+    let edits: Vec<Ulid> = ops
+        .iter()
+        .filter(|o| matches!(o.payload, Payload::BodyEdit(_)))
+        .map(|o| o.op_id)
+        .collect();
+    still_readable(ops, &edits)
 }
 
 /// Of `targets`, those whose text is still there (an op already redacted
