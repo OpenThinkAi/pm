@@ -48,6 +48,20 @@ pub const MAX_BODY_EDIT_BYTES: usize = 32 * 1024 * 1024;
 /// path ([`Op::check_size`]).
 pub const MAX_OP_PAYLOAD_BYTES: usize = 1024 * 1024;
 
+/// The largest ticket number any op may carry and any allocator may issue
+/// (oaudit 2026-09-30; every replica since AGT-3120): 2^53 - 1, the largest
+/// integer the views' JavaScript represents exactly. Far below `i64::MAX`,
+/// so `number + 1` stays in range for SQLite and Postgres. Checked at the
+/// hub's push and on every client ingest path ([`Op::check_number`]).
+pub const MAX_NUMBER: u64 = (1 << 53) - 1;
+
+/// A `field.set number` outside `1..=`[`MAX_NUMBER`] ([`Op::check_number`]).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("number {number} is out of range (1 to {MAX_NUMBER})")]
+pub struct NumberError {
+    pub number: u64,
+}
+
 /// An op whose payload is over its size bound ([`Op::check_size`]).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{kind} {what} is {bytes} bytes, over the {max}-byte limit")]
@@ -145,6 +159,19 @@ impl Op {
             });
         }
         Ok(())
+    }
+
+    /// Refuses a `field.set number` outside `1..=`[`MAX_NUMBER`]
+    /// (AGT-3120): numbers are never lowered, so one near the integer limit
+    /// would end allocation for the whole workspace. Every other op passes.
+    /// A pure function of the op, so every replica and the hub decide alike.
+    pub fn check_number(&self) -> Result<(), NumberError> {
+        match &self.payload {
+            Payload::FieldSet(FieldSet::Number(number)) if !(1..=MAX_NUMBER).contains(number) => {
+                Err(NumberError { number: *number })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Refuses a `redact` with no targets, more than

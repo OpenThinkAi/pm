@@ -88,7 +88,7 @@ use std::process::Command;
 
 use anyhow::Context;
 use pm_core::{Op, Project, Workspace};
-use pm_store::{DocIds, Store};
+use pm_store::{DocIds, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ulid::Ulid;
@@ -865,8 +865,19 @@ pub fn restore(ctx: &Ctx<'_>, dir: &Path) -> Result<()> {
             }
             // A document's body.edit (AGT-1344) and a ticket op both live
             // in this one log; commit_any tells them apart by entity.
-            store.commit_any(&op)?;
-            replayed += 1;
+            match store.commit_any(&op) {
+                Ok(()) => replayed += 1,
+                // AGT-3120: a number no allocator could follow. Leaving the
+                // ticket unnumbered beats refusing the whole backup, or
+                // restoring a workspace that can never number another one.
+                Err(StoreError::InvalidNumber(e)) => {
+                    eprintln!(
+                        "warning: ticket {} restored without its number: {e}",
+                        op.entity
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 

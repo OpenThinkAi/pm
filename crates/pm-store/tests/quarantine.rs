@@ -184,6 +184,104 @@ fn refused_ids(store: &Store) -> Vec<Ulid> {
         .collect()
 }
 
+/// AGT-3120: a pulled number out of range is refused; a pulled marker that
+/// is no date is kept (every replica holds the same register) and gates
+/// nothing. A local verb may write neither.
+#[test]
+fn numbers_out_of_range_are_refused_and_odd_markers_are_inert() {
+    let log = log_head();
+    let (_d, mut store) = replica(&log);
+    let n = log.config.len() as i64;
+    store.apply_pulled_page(&seqd(1, &log.config), n).unwrap();
+    let t = Ulid::new();
+    let parked = |wall_ms: u64, until: &str| {
+        op(
+            t,
+            wall_ms,
+            "laptop",
+            Payload::FieldSet(FieldSet::Parked(Some(pm_core::Parked {
+                until: until.into(),
+            }))),
+        )
+    };
+    let number =
+        |wall_ms: u64, n: u64| op(t, wall_ms, "hub", Payload::FieldSet(FieldSet::Number(n)));
+    let max = pm_core::MAX_NUMBER;
+    let ops = [
+        create(t, 10, "pm"),
+        number(11, i64::MAX as u64),
+        number(12, u64::MAX),
+        number(13, max + 1),
+        number(14, 0),
+        number(15, 7),
+        parked(16, "2099-01-01"),
+        parked(17, "Forever"),
+    ];
+    let pulled = store
+        .apply_pulled_page(&seqd(n + 1, &ops), n + ops.len() as i64)
+        .unwrap();
+    assert_eq!(pulled.applied, 4);
+    assert_eq!(
+        refused_ids(&store),
+        ops[1..5].iter().map(|o| o.op_id).collect::<Vec<_>>()
+    );
+    let ticket = store.ticket(t).unwrap().unwrap();
+    assert_eq!(ticket.number, Some(7));
+    let until = ticket.parked.unwrap();
+    assert_eq!(until.until, "Forever");
+    assert!(!until.is_active("2026-10-01"));
+    assert!(store.rebuild().unwrap().is_empty());
+
+    assert!(matches!(
+        store.commit(&parked(18, "Forever")).unwrap_err(),
+        StoreError::InvalidMarker(_)
+    ));
+    assert!(matches!(
+        store.commit(&number(19, max + 1)).unwrap_err(),
+        StoreError::InvalidNumber(_)
+    ));
+}
+
+/// AGT-3120: a log that took an enormous number before the bound existed
+/// still opens and rebuilds, and the next ticket is numbered from the ones in
+/// range. With no number left, allocation is a typed error.
+#[test]
+fn a_number_from_before_the_bound_does_not_stop_allocation() {
+    let log = log_head();
+    let (dir, mut store) = replica(&log);
+    let n = log.config.len() as i64;
+    store.apply_pulled_page(&seqd(1, &log.config), n).unwrap();
+    let (a, b, c) = (Ulid::new(), Ulid::new(), Ulid::new());
+    for (i, t) in [a, b, c].into_iter().enumerate() {
+        store.commit(&create(t, 10 + i as u64, "pm")).unwrap();
+    }
+    let matt = ActorId::new("matt");
+    assert_eq!(store.allocate_number(a, &matt).unwrap(), 1);
+    let db = rusqlite::Connection::open(dir.path().join("pm.sqlite")).unwrap();
+    let rewrite = |to: i64| {
+        db.execute(
+            "UPDATE ops SET payload = json_set(payload, '$.value', ?1)
+             WHERE json_extract(payload, '$.field') = 'number' AND entity = ?2",
+            rusqlite::params![to, a.to_string()],
+        )
+        .unwrap()
+    };
+    assert_eq!(rewrite(i64::MAX), 1);
+    store.rebuild().unwrap();
+    assert_eq!(
+        store.ticket(a).unwrap().unwrap().number,
+        Some(i64::MAX as u64)
+    );
+    assert_eq!(store.allocate_number(b, &matt).unwrap(), 1);
+
+    rewrite(pm_core::MAX_NUMBER as i64);
+    store.rebuild().unwrap();
+    assert!(matches!(
+        store.allocate_number(c, &matt).unwrap_err(),
+        StoreError::InvalidNumber(_)
+    ));
+}
+
 /// AC1: one inadmissible op among good ones is refused, recorded with its
 /// reason, and the rest of the page lands; the cursor passes it, and the
 /// next page applies as if nothing happened.

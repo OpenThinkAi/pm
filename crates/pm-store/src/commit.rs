@@ -47,9 +47,20 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ticket = commit_in(&tx, op, between)?;
+        let ticket = commit_in(&tx, op, Origin::Local, between)?;
         tx.commit()?;
         Ok(ticket)
+    }
+
+    /// [`Store::commit`] for an op read back from a backup: the same path,
+    /// with [`Origin::Restored`]'s ingest checks.
+    pub(crate) fn commit_restored(&mut self, op: &Op) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        commit_in(&tx, op, Origin::Restored, || Ok(()))?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Gives `ticket` the next human number. One transaction reads the
@@ -82,7 +93,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for op in ops {
-            commit_in(&tx, op, || Ok(()))?;
+            commit_in(&tx, op, Origin::Local, || Ok(()))?;
         }
         let mut tickets = Vec::with_capacity(to_number.len());
         for (ticket, actor) in to_number {
@@ -110,7 +121,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for op in ops {
-            commit_in(&tx, op, || Ok(()))?;
+            commit_in(&tx, op, Origin::Local, || Ok(()))?;
         }
         let mut tickets = Vec::with_capacity(pending.len());
         for ticket in pending {
@@ -154,11 +165,14 @@ fn allocate_number_in(tx: &Transaction<'_>, ticket: Ulid, actor: &ActorId) -> Re
         Some(None) => {}
     }
     // Above every number in use *and* the allocator floor `pm import
-    // vault` raises to the vault's maximum (import.rs, AGT-1347).
+    // vault` raises to the vault's maximum (import.rs, AGT-1347). A number
+    // over the bound, in a log from before AGT-3120, does not count: one
+    // such ticket would otherwise stop every later one from being numbered.
+    let max = pm_core::MAX_NUMBER as i64;
     let next: i64 = tx.query_row(
-        "SELECT MAX(COALESCE((SELECT MAX(number) FROM ticket), 0),
-                    COALESCE((SELECT number_floor FROM workspace), 0)) + 1",
-        [],
+        "SELECT MAX(COALESCE((SELECT MAX(number) FROM ticket WHERE number <= ?1), 0),
+                    COALESCE((SELECT number_floor FROM workspace WHERE number_floor <= ?1), 0)) + 1",
+        params![max],
         |r| r.get(0),
     )?;
     let hlc = Clock::from_latest(latest_hlc(tx)?).send(now_ms());
@@ -169,7 +183,7 @@ fn allocate_number_in(tx: &Transaction<'_>, ticket: Ulid, actor: &ActorId) -> Re
         ticket,
         Payload::FieldSet(FieldSet::Number(next as u64)),
     );
-    commit_in(tx, &op, || Ok(()))?;
+    commit_in(tx, &op, Origin::Local, || Ok(()))?;
     Ok(next as u64)
 }
 
@@ -195,6 +209,7 @@ pub(crate) fn latest_hlc(conn: &Connection) -> Result<Hlc> {
 fn commit_in(
     tx: &Transaction<'_>,
     op: &Op,
+    origin: Origin,
     between: impl FnOnce() -> Result<()>,
 ) -> Result<Option<Ticket>> {
     if exists(
@@ -209,12 +224,12 @@ fn commit_in(
         return Ok(None);
     }
     if matches!(op.payload, Payload::Redact(_)) {
-        return crate::redact::commit_in(tx, op, Origin::Local);
+        return crate::redact::commit_in(tx, op, origin);
     }
     // AGT-2427: an op a redact in the log already names (a restore that
     // replays a redact before its target) lands redacted.
     let op = &*crate::redact::effective(tx, op)?;
-    check_ingest(op, Origin::Local)?;
+    check_ingest(op, origin)?;
     check_ticket_entity(tx, op)?;
     ensure_actor(tx, &op.actor)?;
     let view = next_view(tx, op, Fold::Local)?;
@@ -265,9 +280,16 @@ pub(crate) fn commit_foreign_in(tx: &Transaction<'_>, op: &Op) -> Result<Option<
 /// becomes a file path is safe ([`pm_core::ids::check_op_ids`]); and its
 /// payload is within its size bound ([`Op::check_size`]: a `body.edit`
 /// within [`pm_core::MAX_BODY_EDIT_BYTES`], AGT-1467, any other kind
-/// within [`pm_core::MAX_OP_PAYLOAD_BYTES`], AGT-1482). A replay of the log
+/// within [`pm_core::MAX_OP_PAYLOAD_BYTES`], AGT-1482); and a ticket number
+/// is in range ([`Op::check_number`], AGT-3120). A replay of the log
 /// (`pm doctor --rebuild`) does not re-check: what is in the log already
-/// passed.
+/// passed, or got there before the rule existed.
+///
+/// A `not_before` or `parked` that is not a date
+/// ([`pm_core::markers::check_op_markers`]) is refused from a local verb
+/// only. A pulled or restored one is history other replicas already hold:
+/// refusing it here would leave this one showing the marker it replaced,
+/// where they show none. It is kept, and gates nothing.
 pub(crate) fn check_ingest(op: &Op, origin: Origin) -> Result<()> {
     check_ingest_at(op, now_ms(), origin)
 }
@@ -280,6 +302,10 @@ pub(crate) fn check_ingest_at(op: &Op, now_ms: u64, origin: Origin) -> Result<()
     pm_core::ids::check_op_ids(op)?;
     op.check_size()?;
     op.check_redact()?;
+    op.check_number()?;
+    if origin == Origin::Local {
+        pm_core::markers::check_op_markers(op)?;
+    }
     Ok(())
 }
 
@@ -287,9 +313,12 @@ pub(crate) fn check_ingest_at(op: &Op, now_ms: u64, origin: Origin) -> Result<()
 /// this machine's clock its stamp may be (AGT-1482).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
-    /// Stamped here (a local verb) or read back from a backup (`pm backup
-    /// --restore`): at most [`crate::LOCAL_MAX_FUTURE_SKEW_MS`] ahead.
+    /// Stamped here (a local verb): at most
+    /// [`crate::LOCAL_MAX_FUTURE_SKEW_MS`] ahead.
     Local,
+    /// Read back from a backup (`pm backup --restore`): bounded as a local
+    /// op, but its marker values are history (AGT-3120, [`check_ingest`]).
+    Restored,
     /// Pulled from the hub: at most [`crate::PULL_MAX_FUTURE_SKEW_MS`]
     /// ahead, so a replica whose clock runs behind still pulls.
     Pulled,
@@ -298,7 +327,7 @@ pub(crate) enum Origin {
 impl Origin {
     pub(crate) fn max_future_skew_ms(self) -> u64 {
         match self {
-            Origin::Local => LOCAL_MAX_FUTURE_SKEW_MS,
+            Origin::Local | Origin::Restored => LOCAL_MAX_FUTURE_SKEW_MS,
             Origin::Pulled => crate::sync::PULL_MAX_FUTURE_SKEW_MS,
         }
     }

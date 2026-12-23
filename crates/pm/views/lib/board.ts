@@ -160,7 +160,9 @@ export function markers(t: Ticket, gateLabels: string[], today: string): Marker[
   if (t.hold) {
     out.push({ kind: "held", text: "held", title: `held by ${t.hold.by}: ${t.hold.reason}` });
   }
-  if (t.parked && (t.parked.until === "forever" || t.parked.until >= today)) {
+  // A synced value that is no date parks nothing (AGT-3120).
+  const dated = t.parked !== null && /^\d{4}-\d{2}-\d{2}$/.test(t.parked.until);
+  if (t.parked && (t.parked.until === "forever" || (dated && t.parked.until >= today))) {
     const until = t.parked.until === "forever" ? "indefinitely" : `until ${t.parked.until}`;
     out.push({ kind: "parked", text: "parked", title: `parked ${until}` });
   }

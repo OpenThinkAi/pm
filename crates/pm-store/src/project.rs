@@ -268,14 +268,15 @@ impl Store {
     /// `pm backup --restore` replays a JSONL log of tickets and document
     /// edits interleaved, with no other way to tell which is which — every
     /// other writer (the CLI's own verbs) already knows and calls the
-    /// specific method directly.
+    /// specific method directly. A ticket op is checked as history, not as
+    /// a new write: a marker value that is not a date is kept (AGT-3120).
     pub fn commit_any(&mut self, op: &Op) -> Result<()> {
         // A redact (AGT-2427) of a document is routed by kind: it is not
         // a document edit, and `commit` handles both entity kinds.
         if !matches!(op.payload, Payload::Redact(_)) && self.is_known_doc_id(op.entity)? {
             self.commit_doc_edit(op.entity, op)?;
         } else {
-            self.commit(op)?;
+            self.commit_restored(op)?;
         }
         Ok(())
     }

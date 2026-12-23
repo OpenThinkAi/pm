@@ -139,6 +139,15 @@ pub enum StoreError {
     /// (AGT-1467) — refused on every ingest path, like the hub's push.
     #[error(transparent)]
     OpTooLarge(#[from] pm_core::OpTooLarge),
+    /// A `field.set number` out of range, or an allocator with no number
+    /// left to give (AGT-3120, [`pm_core::Op::check_number`]) — refused on
+    /// every ingest path, like the hub's push.
+    #[error(transparent)]
+    InvalidNumber(#[from] pm_core::NumberError),
+    /// A local op setting `not_before` or `parked` to something that is not
+    /// a date (AGT-3120, [`pm_core::markers::check_op_markers`]).
+    #[error(transparent)]
+    InvalidMarker(#[from] pm_core::markers::MarkerError),
     /// [`crate::Store::apply_redact_backfill`] was handed an op that is
     /// not a `redact` (AGT-2427): a caller bug; nothing is written.
     #[error("op {op_id} ({kind}) is not a redact; the redact backfill applies only redacts")]

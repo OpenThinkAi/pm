@@ -7,10 +7,18 @@
 //! format is fixed-width and zero-padded, two valid dates compare correctly
 //! as strings, which is how [`NotBefore`] and [`Parked`] are compared
 //! against "today".
+//!
+//! An op's value is any string, so a writer that skips these rules could
+//! send one that sorts after every date and hides a ticket for good
+//! (AGT-3120). A local commit and a seeded hub's push refuse it
+//! ([`check_op_markers`]). An op already in a log (pulled, restored, or
+//! seeding a hub) is kept, so every replica holds the same register, but
+//! the value never gates anything: `is_active` is false for it.
 
 use std::fmt;
 
 use crate::domain::{NotBefore, Parked, Waiver};
+use crate::op::{FieldSet, Op, Payload};
 
 /// `parked=forever`: parked with no end date.
 pub const PARKED_FOREVER: &str = "forever";
@@ -60,6 +68,23 @@ pub fn parse_not_before(s: &str) -> Result<NotBefore, MarkerError> {
     })
 }
 
+/// Refuses a `field.set` of `not_before` or `parked` whose value is not
+/// what [`parse_not_before`] / [`parse_parked`] produce. Every other op,
+/// and clearing either marker, passes. A pure function of the op.
+pub fn check_op_markers(op: &Op) -> Result<(), MarkerError> {
+    // Quoted with escapes: the value is another writer's.
+    match &op.payload {
+        Payload::FieldSet(FieldSet::NotBefore(Some(n))) if !n.is_valid() => Err(MarkerError(
+            format!("not_before {:?} is not a YYYY-MM-DD date", n.date),
+        )),
+        Payload::FieldSet(FieldSet::Parked(Some(p))) if !p.is_valid() => Err(MarkerError(format!(
+            "parked {:?} is not a YYYY-MM-DD date or '{PARKED_FOREVER}'",
+            p.until
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// `parked=YYYY-MM-DD|forever`.
 pub fn parse_parked(s: &str) -> Result<Parked, MarkerError> {
     let s = s.trim();
@@ -75,15 +100,27 @@ pub fn parse_parked(s: &str) -> Result<Parked, MarkerError> {
 
 impl NotBefore {
     /// Still gating on `today` (a `YYYY-MM-DD`): the date has not arrived.
+    /// Never, when the value is not a date (AGT-3120).
     pub fn is_active(&self, today: &str) -> bool {
-        self.date.as_str() > today
+        self.is_valid() && self.date.as_str() > today
+    }
+
+    /// Whether the value is a date at all.
+    pub fn is_valid(&self) -> bool {
+        parse_date(&self.date).is_ok()
     }
 }
 
 impl Parked {
     /// Still parked on `today`: forever, or the end date is today or later.
+    /// Never, when the value is neither (AGT-3120).
     pub fn is_active(&self, today: &str) -> bool {
-        self.until == PARKED_FOREVER || self.until.as_str() >= today
+        self.until == PARKED_FOREVER || (self.is_valid() && self.until.as_str() >= today)
+    }
+
+    /// Whether the value is a date or `forever`.
+    pub fn is_valid(&self) -> bool {
+        self.until == PARKED_FOREVER || parse_date(&self.until).is_ok()
     }
 }
 
@@ -218,6 +255,49 @@ mod tests {
             }
             .is_active("9999-12-31")
         );
+    }
+
+    /// AGT-3120: values that sort after every date gate nothing, and the
+    /// op check refuses them; what the CLI produces, and clearing, pass.
+    #[test]
+    fn values_that_are_not_dates_are_inactive_and_refused() {
+        let set = |f: FieldSet| {
+            Op::new(
+                ulid::Ulid::nil(),
+                crate::Hlc::new(1, 0),
+                crate::ActorId::new("a"),
+                ulid::Ulid::nil(),
+                Payload::FieldSet(f),
+            )
+        };
+        let nb = |s: &str| NotBefore { date: s.into() };
+        let parked = |s: &str| Parked { until: s.into() };
+        for bad in [
+            "~",
+            "zzzz",
+            "Forever",
+            "2026-13-01",
+            "9999-99-99",
+            "",
+            "\u{1b}[2J",
+        ] {
+            assert!(!nb(bad).is_active("2026-10-01"), "{bad:?}");
+            assert!(!parked(bad).is_active("2026-10-01"), "{bad:?}");
+            let e = check_op_markers(&set(FieldSet::NotBefore(Some(nb(bad))))).unwrap_err();
+            assert!(!e.0.contains('\u{1b}'), "{e}");
+            assert!(check_op_markers(&set(FieldSet::Parked(Some(parked(bad))))).is_err());
+        }
+        // `forever` is a parked value only.
+        assert!(check_op_markers(&set(FieldSet::NotBefore(Some(nb("forever"))))).is_err());
+        for ok in [
+            FieldSet::NotBefore(Some(nb("2026-10-01"))),
+            FieldSet::NotBefore(None),
+            FieldSet::Parked(Some(parked("2026-10-01"))),
+            FieldSet::Parked(Some(parked("forever"))),
+            FieldSet::Parked(None),
+        ] {
+            assert_eq!(check_op_markers(&set(ok)), Ok(()));
+        }
     }
 
     #[test]
