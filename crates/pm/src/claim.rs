@@ -126,6 +126,13 @@ pub fn claim(ctx: &Ctx<'_>, args: ClaimArgs) -> Result<()> {
                     }
                     Err(taken.into_error(&ws))
                 }
+                Outcome::Contested => {
+                    let id = verbs::ref_id(&ws, &ticket);
+                    Err(hub_required(CliError::error(format!(
+                        "nobody holds {id}, but someone keeps changing it with a later timestamp \
+                         than this machine's; wait a moment and run `pm claim {id}` again"
+                    ))))
+                }
             }
         }
         (None, true) => {
@@ -239,6 +246,8 @@ struct Claimer<'a> {
 enum Outcome {
     Claimed(Ticket),
     Taken(Taken),
+    /// Nobody has it, but the hub called the claim stale twice (AGT-3111).
+    Contested,
 }
 
 /// What a loser learns: who holds the ticket and since when (the
@@ -359,13 +368,9 @@ impl Claimer<'_> {
             )
             .map_err(hub_required)?;
             (stamper, claim, ack) = self.push_claim(hub, id)?;
-        }
-        if is_stale(&ack) {
-            return Err(hub_required(CliError::error(format!(
-                "nobody holds {}, but it keeps being changed at a later stamp than this \
-                 machine's clock gives; run the claim again",
-                verbs::ref_id(self.ws, &self.reload(id)?)
-            ))));
+            if is_stale(&ack) {
+                return Ok(Outcome::Contested);
+            }
         }
         if let Some(rejected) = ack.rejected {
             let ticket = self.reload(id)?;
@@ -489,6 +494,8 @@ fn claim_ready(ctx: &Ctx<'_>, claimer: &mut Claimer<'_>, project: Option<&str>) 
             // Taken by someone else, or deleted (`attempt`'s not-found)
             // inside the race window: neither is this call's failure.
             Ok(Outcome::Taken(_)) => {}
+            // Free, but it must not keep this call from the rest.
+            Ok(Outcome::Contested) => {}
             Err(e) if e.code == exit::NOT_FOUND => {}
             Err(e) => return Err(e),
         }

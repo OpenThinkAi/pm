@@ -734,8 +734,8 @@ assignee` naming an actor, pushed by an actor-bound token, is judged by
 the same `claim_admissible` and refused with the same ack — unless it
 restates the ticket's current assignee (see [Token actor
 bindings](#token-actor-bindings-agt-1450)). It too is `stale_stamp` when
-the assignee it would replace has a stamp not before its own. Unrestricted tokens are not
-arbitrated. A bound token's unassign, and its transition out of a
+the assignee it would replace has a stamp not before its own.
+Unrestricted tokens are not arbitrated. A bound token's unassign, and its transition out of a
 started state, are refused with `code: held_by_another` when the ticket
 is held by an actor its binding does not permit (AGT-2428, see [Token
 actor bindings](#token-actor-bindings-agt-1450)).
@@ -759,8 +759,9 @@ replay/pull behaviour (`Fold::Replay` / `Fold::Foreign`).
   through the normal outbox; `rejected` → log nothing, print
   `{taken_by, at, state, reason}` and exit 75 (`code: deleted` → exit 3,
   as the local path does; `code: stale_stamp` → sync and claim again, once,
-  then exit 1: nobody has the ticket, so it is not a 75). Do not batch the companion write with the
-  claim: it would be stored even when the claim is refused.
+  then exit 1: nobody has the ticket, so it is not a 75). Do not batch the
+  companion write with the claim: it would be stored even when the claim is
+  refused.
 - **`pm sync` (AGT-1395)** treats a `rejected` entry as *acknowledged and
   dropped*: call `mark_pushed` for its `op_id` like any other ack, so it
   leaves the outbox and is never re-pushed. Nothing else is required for

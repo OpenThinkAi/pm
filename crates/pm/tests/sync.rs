@@ -731,7 +731,7 @@ fn a_claim_raced_by_a_future_stamp_is_tried_again() {
     let mut alice = Replica::init("alice");
     let hub_ws = alice.workspace_id().to_ascii_lowercase();
     let token = create_token(&db, "alice", &hub_ws);
-    for title in ["raced once", "raced always"] {
+    for title in ["raced once", "raced always", "quiet"] {
         alice.ok(&["new", "--title", title]);
     }
     alice.configure(&hub_url, &token);
@@ -786,6 +786,9 @@ fn a_claim_raced_by_a_future_stamp_is_tried_again() {
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
     assert!(err(&out).contains("nobody holds T-2"), "{}", err(&out));
     assert!(alice.log("T-2").iter().all(|op| op["kind"] != "claim"));
+    // `--ready` leaves it and takes the next one.
+    let (code, ticket) = alice.json(&["claim", "--ready"]);
+    assert_eq!((code, &ticket["id"]), (0, &json!("T-3")), "{ticket}");
 
     // The hub agrees, as a replica that pulls the whole log sees it.
     alice.configure(&hub_url, &token);
