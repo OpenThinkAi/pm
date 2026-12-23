@@ -14,8 +14,11 @@
 #[path = "../../pm-hub/tests/common/mod.rs"]
 mod hub;
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -660,6 +663,140 @@ fn claims_are_arbitrated_by_the_hub_once_seeded() {
     }
 }
 
+/// The hub at `port` behind a proxy that runs `before` ahead of forwarding
+/// each push of a claim: what another client gets in between a claimer's
+/// sync and its claim. Returns the proxy's URL.
+fn hub_with_race(port: u16, before: impl Fn() + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                continue;
+            }
+            let (method, rest) = line.split_once(' ').unwrap();
+            let path = rest.split(' ').next().unwrap();
+            let mut headers = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let Some((name, value)) = header.trim_end().split_once(": ") else {
+                    break;
+                };
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.parse().unwrap(),
+                    "authorization" | "pm-accept-ops" => headers.push(header.trim_end().into()),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            if String::from_utf8_lossy(&body).contains(r#""kind":"claim""#) {
+                before();
+            }
+            let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+            let resp = request_body(port, method, path, &headers, &body);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.status,
+                resp.body.len(),
+                resp.body
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+/// AGT-3111: a write stamped hours ahead lands on a free ticket between
+/// `pm claim`'s sync and its claim. The hub refuses the claim as stale, and
+/// `pm claim` syncs and claims again, once: it wins, everywhere. Raced on
+/// every try, it exits 1 (nobody has the ticket, so not 75) and writes
+/// nothing.
+#[test]
+fn a_claim_raced_by_a_future_stamp_is_tried_again() {
+    let Some((_container, db)) = postgres_for("a_claim_raced_by_a_future_stamp_is_tried_again")
+    else {
+        return;
+    };
+    let port = free_port();
+    let mut hub = spawn_hub(&db, port);
+    wait_for_health(&mut hub, port);
+    let hub_url = format!("http://127.0.0.1:{port}");
+
+    let mut alice = Replica::init("alice");
+    let hub_ws = alice.workspace_id().to_ascii_lowercase();
+    let token = create_token(&db, "alice", &hub_ws);
+    for title in ["raced once", "raced always"] {
+        alice.ok(&["new", "--title", title]);
+    }
+    alice.configure(&hub_url, &token);
+    alice.sync();
+
+    // An unassign of a ticket nobody has, stamped `hours` ahead.
+    let unassign = {
+        let (token, hub_ws) = (token.clone(), hub_ws.clone());
+        move |ticket: Ulid, hours: u64| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let op = Op::new(
+                Ulid::new(),
+                Hlc::new(now + hours * 3_600_000, 0),
+                ActorId::new("mallory"),
+                ticket,
+                Payload::FieldSet(FieldSet::Assignee(None)),
+            );
+            let resp = request_body(
+                port,
+                "POST",
+                &format!("/w/{hub_ws}/ops"),
+                &[&format!("Authorization: Bearer {token}")],
+                json!({ "ops": [op] }).to_string().as_bytes(),
+            );
+            assert_eq!(resp.status, 200, "{}", resp.body);
+        }
+    };
+    let id = |r: &str| -> Ulid { alice.show(r)["ulid"].as_str().unwrap().parse().unwrap() };
+    let (once, always) = (id("T-1"), id("T-2"));
+
+    let raced = AtomicBool::new(false);
+    let push = unassign.clone();
+    let url = hub_with_race(port, move || {
+        if !raced.swap(true, Ordering::SeqCst) {
+            push(once, 1);
+        }
+    });
+    alice.configure(&url, &token);
+    alice.ok(&["claim", "T-1"]);
+    assert_eq!(alice.show("T-1")["assignee"], "alice");
+
+    // Each write is stamped later than the last, and so than the retry.
+    let hours = AtomicU64::new(2);
+    let url = hub_with_race(port, move || {
+        unassign(always, hours.fetch_add(1, Ordering::SeqCst))
+    });
+    alice.configure(&url, &token);
+    let out = alice.pm(&["claim", "T-2"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains("nobody holds T-2"), "{}", err(&out));
+    assert!(alice.log("T-2").iter().all(|op| op["kind"] != "claim"));
+
+    // The hub agrees, as a replica that pulls the whole log sees it.
+    alice.configure(&hub_url, &token);
+    alice.sync();
+    let mut bob = Replica::clone_from(&alice, "bob");
+    bob.configure(&hub_url, &token);
+    let (code, taken) = bob.json(&["claim", "T-1"]);
+    assert_eq!((code, &taken["taken_by"]), (75, &json!("alice")), "{taken}");
+    alice.ok(&["claim", "T-2"]);
+}
+
 /// A claim the local database admitted while it was the authority (Bob
 /// claimed with no hub configured, after Alice's seed) that the hub
 /// refuses when it finally goes up: `pm sync` reads the `seq: null` ack
@@ -745,7 +882,8 @@ use pm_core::op::{
     BodyEdit, CommentAdd, FieldSet, LabelAdd, RelationAdd, StateTransition, TicketCreate,
 };
 use pm_core::{
-    ActorId, Body, Clock, Op, Payload, Priority, Project, ProjectStatus, Relation, RelationKind,
+    ActorId, Body, Clock, Hlc, Op, Payload, Priority, Project, ProjectStatus, Relation,
+    RelationKind,
 };
 use pm_store::Store;
 use ulid::Ulid;

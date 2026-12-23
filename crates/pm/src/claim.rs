@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use pm_core::markers::date_from_ms;
 use pm_core::op::{Claim, FieldSet};
-use pm_core::{ActorId, ClaimRejected, Hlc, Payload, StateCategory, Ticket, Workspace};
+use pm_core::{ActorId, ClaimRejected, Hlc, Op, Payload, StateCategory, Ticket, Workspace};
 use pm_store::{ReadyQuery, Store, StoreError};
 use serde_json::{Value, json};
 use ulid::Ulid;
@@ -66,6 +66,11 @@ const BRANCH_KEY: &str = "branch";
 /// The hub's `code` for a claim on a deleted ticket (`docs/hub-api.md`
 /// §Claims): the local path's [`ClaimRejected::Deleted`], exit 3.
 const CODE_DELETED: &str = "deleted";
+
+/// The hub's `code` for a claim on a free ticket that someone changed at a
+/// later stamp than the claim's (`docs/hub-api.md` §Claims, AGT-3111).
+/// Nobody has it, so it is never exit 75.
+const CODE_STALE_STAMP: &str = "stale_stamp";
 
 pub fn claim(ctx: &Ctx<'_>, args: ClaimArgs) -> Result<()> {
     // Clap's `requires` is satisfied by a bool flag's default, so the
@@ -339,11 +344,29 @@ impl Claimer<'_> {
     /// logged here only once admitted — as a pulled op, so the store does
     /// not judge it again — followed by the `--branch` write, which is an
     /// ordinary local op pushed through the outbox.
+    ///
+    /// A claim the hub calls stale (AGT-3111) raced a write this replica had
+    /// not pulled, stamped ahead of its clock. Syncing brings that write in
+    /// and moves the clock past it, so the claim is tried once more.
     fn attempt_hub(&mut self, hub: &HubClient, id: Ulid) -> Result<Outcome> {
-        // Stamped now, after the sync `claim` ran: past every op pulled.
-        let mut stamper = Stamper::new(self.store, self.actor.clone())?;
-        let claim = stamper.op(id, self.claim_payload());
-        let ack = sync::push_claim(hub, &claim).map_err(hub_required)?;
+        let (mut stamper, mut claim, mut ack) = self.push_claim(hub, id)?;
+        if is_stale(&ack) {
+            sync::run_once(
+                self.ctx,
+                self.store,
+                hub,
+                &sync::Limits::from_env(self.ctx.env),
+            )
+            .map_err(hub_required)?;
+            (stamper, claim, ack) = self.push_claim(hub, id)?;
+        }
+        if is_stale(&ack) {
+            return Err(hub_required(CliError::error(format!(
+                "nobody holds {}, but it keeps being changed at a later stamp than this \
+                 machine's clock gives; run the claim again",
+                verbs::ref_id(self.ws, &self.reload(id)?)
+            ))));
+        }
         if let Some(rejected) = ack.rejected {
             let ticket = self.reload(id)?;
             if rejected.code == CODE_DELETED {
@@ -392,6 +415,14 @@ impl Claimer<'_> {
         Ok(Outcome::Claimed(self.reload(id)?))
     }
 
+    /// Pushes a fresh claim of `id`, stamped now: past every op pulled.
+    fn push_claim(&mut self, hub: &HubClient, id: Ulid) -> Result<(Stamper, Op, sync::Ack)> {
+        let mut stamper = Stamper::new(self.store, self.actor.clone())?;
+        let claim = stamper.op(id, self.claim_payload());
+        let ack = sync::push_claim(hub, &claim).map_err(hub_required)?;
+        Ok((stamper, claim, ack))
+    }
+
     fn claim_payload(&self) -> Payload {
         Payload::Claim(Claim {
             state: self.started.clone(),
@@ -408,6 +439,12 @@ impl Claimer<'_> {
             .ticket(id)?
             .ok_or_else(|| CliError::error(format!("ticket {id} vanished during claim")))
     }
+}
+
+fn is_stale(ack: &sync::Ack) -> bool {
+    ack.rejected
+        .as_ref()
+        .is_some_and(|r| r.code == CODE_STALE_STAMP)
 }
 
 fn branch_payload(branch: &str) -> Payload {

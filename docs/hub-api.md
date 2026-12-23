@@ -679,7 +679,9 @@ foreign_workspace` (pm-store's `ForeignWorkspace`).
 
 **Seeded workspace.** A pushed `claim` is admitted only if
 `TicketView::claim_admissible` holds against the hub's view at that point
-in the batch — the check pm-store runs locally, unchanged. An admitted
+in the batch — the check pm-store runs locally, unchanged — and only if
+it would take effect: its stamp must be later than the stamps of the
+state and assignee it sets (AGT-3111, `stale_stamp` below). An admitted
 claim is stored and folded. A refused one is **not stored** (no seq, no
 `ops` row, never served by a pull) and its ack is:
 
@@ -705,6 +707,9 @@ claim is stored and folded. A refused one is **not stored** (no seq, no
   `deleted` whatever else holds; a claimed ticket is `not_unstarted`,
   since the claim moved it to a started state). A bound token's refused
   unassign or transition is `held_by_another` (AGT-2428, below).
+  `stale_stamp` (AGT-3111) is none of these: the ticket is free
+  (`taken_by: null`, an unstarted `state`), but `at`, the stamp of its last
+  state or assignee write, is not before the claim's.
 - `reason`: `pm_core::ClaimRejected`'s message, the string `pm claim
   --json` puts in `reason`.
 
@@ -717,15 +722,19 @@ one is admitted. A re-push of an admitted claim is idempotent (`stored:
 false`, the existing seq; not re-arbitrated). A re-push of a refused one
 is a fresh claim — arbitrated again, and admitted if the ticket has since
 been freed. The hub admits; pm-core's rules then decide what the admitted
-claim's write does, so a client stamps a claim with its current clock: a
-claim stamped before the unclaim it follows would be admitted, stored,
-and lose the LWW register everywhere.
+claim's write does, and an older write loses its LWW register everywhere.
+So a claim stamped at or before the unclaim it follows, or before a write
+someone stamped ahead of the clock (up to a day is allowed), is refused as
+`stale_stamp` rather than acknowledged and lost (AGT-3111). A client that
+gets it pulls, which moves its clock past the later write, and claims
+again.
 
 **Assignments from bound tokens (AGT-1482).** Once seeded, a `field.set
 assignee` naming an actor, pushed by an actor-bound token, is judged by
 the same `claim_admissible` and refused with the same ack — unless it
 restates the ticket's current assignee (see [Token actor
-bindings](#token-actor-bindings-agt-1450)). Unrestricted tokens are not
+bindings](#token-actor-bindings-agt-1450)). It too is `stale_stamp` when
+the assignee it would replace has a stamp not before its own. Unrestricted tokens are not
 arbitrated. A bound token's unassign, and its transition out of a
 started state, are refused with `code: held_by_another` when the ticket
 is held by an actor its binding does not permit (AGT-2428, see [Token
@@ -749,7 +758,8 @@ replay/pull behaviour (`Fold::Replay` / `Fold::Foreign`).
   companion write (`--branch`'s `field.set ext`), which then goes out
   through the normal outbox; `rejected` → log nothing, print
   `{taken_by, at, state, reason}` and exit 75 (`code: deleted` → exit 3,
-  as the local path does). Do not batch the companion write with the
+  as the local path does; `code: stale_stamp` → sync and claim again, once,
+  then exit 1: nobody has the ticket, so it is not a 75). Do not batch the companion write with the
   claim: it would be stored even when the claim is refused.
 - **`pm sync` (AGT-1395)** treats a `rejected` entry as *acknowledged and
   dropped*: call `mark_pushed` for its `op_id` like any other ack, so it
@@ -765,7 +775,14 @@ replay/pull behaviour (`Fold::Replay` / `Fold::Foreign`).
   `rejected.state` and `field.set assignee` to `rejected.taken_by`,
   stamped now: both replicas then converge on the hub's answer, and the
   compensation pushes as an ordinary op. `pm sync` should report the
-  rejection either way.
+  rejection either way. A `stale_stamp` (an assignee write by a bound
+  token, in practice) is reconciled the same way, to a ticket nobody has;
+  make the assignment again after the sync.
+- **Mixed versions (AGT-3111).** A `pm` from before `stale_stamp` treats it
+  as any refusal: `pm claim` writes nothing and exits 75 with `taken_by:
+  null` and this `reason` (`--ready` goes on to the next ticket), and `pm
+  sync` reconciles. A hub from before it never answers it; `pm claim`
+  against one works as it always did, the lost claim included.
 
 ### `POST /w/{workspace}/seeded` — end the seed
 

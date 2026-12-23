@@ -520,10 +520,9 @@ fn once_seeded_the_hub_arbitrates_claims_first_come() {
     assert!(!logged.contains(&loser.op_id.to_string()));
 
     // Unclaim (back to triage, unassigned): claimable again. The claim
-    // is stamped after the unclaim, as a client's clock would stamp it:
-    // the hub admits a claim, and pm-core's LWW decides what its write
-    // does — an admitted claim stamped before the unclaim would land in
-    // the log and lose the register, on the hub as on every client.
+    // is stamped after the unclaim, as a client's clock would stamp it. One
+    // stamped before it would lose the register wherever it landed, so the
+    // hub refuses it and stores nothing (AGT-3111).
     push_ok(
         port,
         &studio,
@@ -532,6 +531,15 @@ fn once_seeded_the_hub_arbitrates_claims_first_come() {
             &assignee(t, 401, &winner.actor.to_string(), None),
         ],
     );
+    let stored = count_ops(&url);
+    let (status, body) = push(port, &studio, &[&claim(t, 350, "early")]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ops"][0]["stored"], false, "{body}");
+    let rejected = &body["ops"][0]["rejected"];
+    assert_eq!(rejected["code"], "stale_stamp", "{body}");
+    assert_eq!(rejected["taken_by"], Value::Null, "{body}");
+    assert_eq!(rejected["at"]["wall_ms"], 401, "{body}");
+    assert_eq!(count_ops(&url), stored);
     let body = push_ok(port, &studio, &[&claim(t, 450, "late")]);
     assert!(body["ops"][0]["seq"].is_i64());
     assert_eq!(

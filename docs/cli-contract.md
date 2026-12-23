@@ -791,7 +791,11 @@ ticket instead), `--project <PROJECT>` (only meaningful with `--ready`),
     waits in the outbox for the next `pm sync`; a note says so on stderr).
     Refused: nothing is written, exit `75` with the same `--json` shape as
     a local `75` — `taken_by`, `at`, `state` and `reason` are the hub's —
-    or exit `3` when the hub reports the ticket deleted. `--ready` treats a
+    or exit `3` when the hub reports the ticket deleted. If someone
+    changed the free ticket at a later stamp since that sync (the hub's
+    `stale_stamp`, AGT-3111), the verb syncs and claims once more; refused
+    for the same reason again, it exits `1`, not `75`, with nothing
+    written: nobody has the ticket. `--ready` treats a
     hub `75` as it treats a local one: the next candidate is tried.
   - **not yet seeded** — the local database decides, as with no hub: the
     claim goes up with the seed, which the hub stores without arbitrating.

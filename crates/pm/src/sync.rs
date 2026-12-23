@@ -631,7 +631,7 @@ pub(crate) struct Rejected {
     /// The ticket's state at the hub.
     pub state: String,
     /// `not_unstarted` | `already_assigned` | `deleted`, or
-    /// `held_by_another` (AGT-2428).
+    /// `held_by_another` (AGT-2428) or `stale_stamp` (AGT-3111).
     pub code: String,
     /// `pm_core::ClaimRejected`'s message.
     pub reason: String,
