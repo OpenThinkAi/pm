@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -828,4 +830,71 @@ fn pages_are_capped_by_bytes_and_keep_the_cursor_contract() {
     // A small `limit` still wins when it is the tighter bound.
     let (ops, _, _) = pull(port, &token, "?since=0&limit=1");
     assert_eq!(ops.len(), 1);
+}
+
+/// AGT-3113: a token whose clients stop reading their pages keeps only its
+/// own pull slots. Its next pull is `503 busy`; auth, `/health` and another
+/// token's pulls go on; and a client that hangs up frees its slot.
+#[test]
+fn stalled_pulls_hold_only_their_tokens_slots() {
+    let Some((_container, url)) = postgres_for("stalled_pulls_hold_only_their_tokens_slots") else {
+        return;
+    };
+    let port = free_port();
+    let mut hub = spawn_hub(&url, port);
+    wait_for_health(&mut hub, port);
+    let greedy = create_token(&url, "greedy", "saltline");
+    let other = create_token(&url, "other", "saltline");
+    let op = at(
+        1_000,
+        "matt",
+        Ulid::new(),
+        Payload::BodyEdit(BodyEdit {
+            // Far more than the socket buffers between hub and client hold.
+            update: bytes(24 << 20, 1),
+        }),
+    );
+    push_texts(
+        port,
+        &greedy,
+        &[(op.op_id.to_string(), serde_json::to_string(&op).unwrap())],
+    );
+    let get = |token: &str, route: &str| {
+        request(
+            port,
+            "GET",
+            &format!("/w/saltline/{route}"),
+            &[&format!("Authorization: Bearer {token}")],
+        )
+    };
+    let mut stalled: Vec<TcpStream> = (0..4)
+        .map(|_| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                stream,
+                "GET /w/saltline/ops HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer {greedy}\r\n\r\n"
+            )
+            .unwrap();
+            // Its page is on the way, so it holds a slot; read no more.
+            stream.read_exact(&mut [0u8; 16]).unwrap();
+            stream
+        })
+        .collect();
+
+    let busy = get(&greedy, "ops");
+    assert_eq!(busy.status, 503, "{busy:?}");
+    assert!(busy.body.contains(r#""error":"busy""#), "{busy:?}");
+    assert!(
+        busy.headers
+            .iter()
+            .any(|(k, v)| k == "retry-after" && v == "1"),
+        "{busy:?}"
+    );
+    assert_eq!(get(&greedy, "whoami").status, 200);
+    assert_eq!(request(port, "GET", "/health", &[]).status, 200);
+    assert_eq!(get(&other, "ops").status, 200);
+
+    drop(stalled.pop());
+    assert_eq!(get(&greedy, "ops").status, 200);
 }

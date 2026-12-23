@@ -444,12 +444,12 @@ Errors (all JSON, `error` names the case, `reason` says what to fix):
 | `400` | `actor_not_allowed` | `index`, `op_id` | a fresh op's `actor`, or an actor its payload names (`claim.assignee`, `hold.by`, `field.set assignee`, `actor.upsert id`), matches none of the token's actor patterns; `reason` names the token, its patterns and the field (see [Token actor bindings](#token-actor-bindings-agt-1450)) |
 | `400` | `reserved_actor` | `index`, `op_id` | a fresh op authored as `hub`, or naming `hub` in one of those payload fields — from any token once the workspace is seeded, from a bound token while seeding |
 | `400` | `foreign_workspace` | `index`, `op_id` | a config op (`workspace.set`, `state.upsert`, `actor.upsert`) for a workspace Ulid other than the one this hub workspace's config already belongs to |
-| `400` | `invalid_batch` | — | the body is not UTF-8 / not JSON / not `{"ops": [...]}`, or the batch has more than 1000 ops |
+| `400` | `invalid_batch` | — | the body is not UTF-8 / not JSON / not `{"ops": [...]}`, or the batch has more than 1000 ops (parsing stops at the first op over the limit, AGT-3110) |
 | `400` | `config_not_allowed` | `index`, `op_id` | a `workspace.set`, `state.upsert` or `actor.upsert` pushed by an actor-bound token while the workspace is seeding or has no config yet (AGT-2429; only an unrestricted token may fix the workspace's identity) |
 | `400` | `number_not_allowed` | `index`, `op_id` | a `field.set number` pushed to a seeded workspace (only the hub numbers tickets then, whatever the op's `actor`), or pushed while seeding by an actor-bound token (only an unrestricted token seeds numbers, AGT-1482) |
 | `400` | `duplicate_number` | `index`, `op_id` | in seed mode, a `field.set number` whose number another ticket already holds, or whose ticket is already numbered |
 | `413` | `too_large` | — | the body exceeds 64 MiB (by `Content-Length`, answered before reading; or discovered while reading) |
-| `408` | `body_timeout` | — | the body did not arrive within 5 minutes (`pm_hub::ops::BODY_READ_TIMEOUT`, AGT-2430); nothing was stored |
+| `408` | `body_timeout` | — | no byte of the body arrived for 30 seconds (`pm_hub::ops::BODY_IDLE_TIMEOUT`, AGT-3120), or all of it did not within 5 minutes (`BODY_READ_TIMEOUT`, AGT-2430); nothing was stored |
 | `503` | `busy` | — | the hub's in-flight push budget, or this token's 128 MiB share of it, cannot fit this body right now (AGT-2430, see Limits); answered before reading the body, with `Retry-After: 1`; nothing was stored, retry |
 
 Limits: **1000 ops per batch, 64 MiB per request body**
@@ -472,8 +472,9 @@ pushes may hold at most **128 MiB** of it
 (`pm_hub::ops::TOKEN_PUSH_BUDGET_BYTES`, two pushes at the limit), so a
 single client cannot fill the budget and keep every other client out; a
 push past its token's share is also `503 busy`, with a `reason` naming
-the token's share. Reading a body is limited to 5 minutes (`408
-body_timeout`), so a stalled upload releases its share. `pm sync`
+the token's share. Reading a body is limited to 30 seconds without a
+byte and 5 minutes in all (`408 body_timeout`), so a stalled upload
+releases its share. `pm sync`
 reports a `503 busy` as the hub being busy (retry; nothing was lost),
 not as a database outage.
 
@@ -546,18 +547,32 @@ Response `200`:
   hole.
 - `since` at or beyond `head` is `200 {"ops": [], "next": <since>,
   "head": <head>}`.
-- Pulls run on a connection pushes never use and read only committed
+- Pulls run on a database connection of their own and read only committed
   rows, so a pull never waits for an in-flight push and never sees a
-  partial batch.
+  partial batch, and a run of large pages does not hold up auth or
+  `/health` (AGT-3113).
+
+**In-flight bound (AGT-3113).** The hub builds and sends at most **16**
+pull pages at once, and **4** for one token
+(`pm_hub::pull::{MAX_PULLS, TOKEN_MAX_PULLS}`). A pull over either waits
+up to 5 seconds for a slot (`PULL_WAIT`), so a burst of agents sharing a
+token is served rather than refused, and is then `503 busy`. A page's slot
+is held until the page is sent; a client that takes no byte of it for 30
+seconds (`SEND_IDLE_TIMEOUT`) has its connection closed mid-body, which it
+sees as a failed read (the body is shorter than its `Content-Length`).
+Neither moves the client's cursor: it asks again from the same `since`.
+`pm` tries a busy pull three more times, a second apart, before it reports
+the hub as busy; a build from before this limit reports it at once.
 
 Errors:
 
 | Status | `error` | When |
 |---|---|---|
 | `400` | `invalid_query` | `since` is not an integer `>= 0`, `limit` is not an integer `>= 1`, `kind` is anything but `redact`, the query names another parameter, or it is not decodable |
+| `503` | `busy` | no pull slot came free within 5 seconds (AGT-3113); sent with `Retry-After: 1`; nothing was read, retry |
 
-The body is `{"error": "invalid_query", "reason": "…"}`; `reason` quotes
-the offending value.
+The body is `{"error": "…", "reason": "…"}`; an `invalid_query` `reason`
+quotes the offending value.
 
 ### How the order is kept
 

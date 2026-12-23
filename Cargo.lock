@@ -1651,6 +1651,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "getrandom 0.3.4",
+ "http-body",
  "pm-core",
  "pm-store",
  "rustls",

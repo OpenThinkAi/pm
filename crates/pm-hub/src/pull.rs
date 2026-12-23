@@ -28,22 +28,41 @@
 //! serves every workspace, and a rolled-back push burns its values), so
 //! nothing counts them.
 //!
-//! Pulls run on the reader connection and never wait for a push, which
+//! Pulls run on a connection of their own and never wait for a push, which
 //! holds the writer connection and the workspace row lock; a pull only
-//! ever sees committed ops.
+//! ever sees committed ops. Auth and `/health` use another connection
+//! (AGT-3113), so a run of large pages does not hold them up.
+//!
+//! **In-flight bound (AGT-3113).** A page is buffered twice while it is
+//! built (rows, then text) and once until it is sent, so at most
+//! [`MAX_PULLS`] pulls, and [`TOKEN_MAX_PULLS`] of one token, hold one at a
+//! time. The next waits up to [`PULL_WAIT`] for a slot, then gets `503
+//! busy` with `Retry-After`; it has read nothing, and the client's cursor
+//! has not moved. The wait is what lets a burst of agents sharing a token
+//! sync at once. A slot is held until its page is sent, and given up when
+//! the client takes no byte for [`SEND_IDLE_TIMEOUT`].
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use axum::Json;
+use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use http_body::{Frame, SizeHint};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::timeout;
 
 use crate::Db;
 use crate::auth::Authed;
+use crate::ops::ErrorBody;
 
 /// Ops per page when the request names no `limit`.
 pub const DEFAULT_PAGE_OPS: i64 = 500;
@@ -61,16 +80,136 @@ pub const MAX_PAGE_OPS: i64 = 1000;
 /// until `next >= head` — every client, old or new — needs nothing else.
 pub const MAX_PAGE_BYTES: i64 = 16 * 1024 * 1024;
 
-/// The structured error body of a 400 from this route.
-#[derive(Serialize)]
-struct ErrorBody {
-    error: &'static str,
-    reason: String,
+/// Pull pages buffered at once, across workspaces (AGT-3113): with
+/// [`MAX_PAGE_BYTES`] a page, 256 MiB of ordinary pages, the push budget's
+/// size (`ops::PUSH_BUDGET_BYTES`).
+pub const MAX_PULLS: usize = 16;
+/// Of those, the most one token may hold.
+pub const TOKEN_MAX_PULLS: usize = 4;
+/// How long a pull waits for a slot before it is `503 busy`.
+pub const PULL_WAIT: Duration = Duration::from_secs(5);
+/// How long a client may take no byte of its page before the hub drops
+/// the page and its slot.
+pub const SEND_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A page is sent in pieces of this size; one no larger goes out whole.
+const SEND_CHUNK: usize = 64 * 1024;
+
+/// The pulls in flight (see the module doc).
+pub struct PullBudget {
+    global: Arc<Semaphore>,
+    /// Each token's slots, while one of its pulls holds or awaits one.
+    tokens: Mutex<HashMap<i64, Arc<Semaphore>>>,
+}
+
+impl Default for PullBudget {
+    fn default() -> Self {
+        PullBudget {
+            global: Arc::new(Semaphore::new(MAX_PULLS)),
+            tokens: Mutex::default(),
+        }
+    }
+}
+
+/// One pull's slot, given back when dropped.
+struct Slot {
+    _global: OwnedSemaphorePermit,
+    _token: OwnedSemaphorePermit,
+}
+
+impl PullBudget {
+    /// A slot for a pull of `token`, or `Busy` once `wait` has passed. The
+    /// token's own share comes first, so a token over its share waits
+    /// without holding a slot others could use.
+    async fn acquire(&self, token: i64, wait: Duration) -> Result<Slot, PullError> {
+        let share = {
+            let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+            // Permits and waiters hold a clone, so one reference means idle.
+            tokens.retain(|_, s| Arc::strong_count(s) > 1);
+            tokens
+                .entry(token)
+                .or_insert_with(|| Arc::new(Semaphore::new(TOKEN_MAX_PULLS)))
+                .clone()
+        };
+        let slot = async {
+            Slot {
+                _token: share.acquire_owned().await.expect("never closed"),
+                _global: self
+                    .global
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("never closed"),
+            }
+        };
+        timeout(wait, slot).await.map_err(|_| PullError::Busy)
+    }
+}
+
+/// A page on its way out, a chunk at a time; [`send`] fills it.
+struct PageBody {
+    chunks: mpsc::Receiver<Bytes>,
+    remaining: u64,
+}
+
+impl http_body::Body for PageBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        Poll::Ready(match ready!(self.chunks.poll_recv(cx)) {
+            Some(chunk) => {
+                self.remaining -= chunk.len() as u64;
+                Some(Ok(Frame::data(chunk)))
+            }
+            None if self.remaining == 0 => None,
+            // `send` gave up: break the connection, so the client sees a
+            // failed read and never a short page.
+            None => Some(Err(io::ErrorKind::TimedOut.into())),
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// `page` as a response body that keeps `slot` until it is sent, or until
+/// the client takes nothing for `idle`.
+fn page_body(page: String, slot: Slot, idle: Duration) -> Body {
+    if page.len() <= SEND_CHUNK {
+        return Body::from(page);
+    }
+    let (tx, chunks) = mpsc::channel(1);
+    let body = PageBody {
+        chunks,
+        remaining: page.len() as u64,
+    };
+    tokio::spawn(async move {
+        let _slot = slot;
+        // Copied out, so a chunk the client never reads does not keep the
+        // whole page alive.
+        for chunk in page.as_bytes().chunks(SEND_CHUNK) {
+            let sent = timeout(idle, tx.send(Bytes::copy_from_slice(chunk))).await;
+            if !matches!(sent, Ok(Ok(()))) {
+                return;
+            }
+        }
+    });
+    Body::new(body)
 }
 
 #[derive(Debug)]
 enum PullError {
     Query(String),
+    /// No slot came free in time (AGT-3113).
+    Busy,
     Db(tokio_postgres::Error),
 }
 
@@ -85,10 +224,18 @@ impl IntoResponse for PullError {
         match self {
             PullError::Query(reason) => (
                 StatusCode::BAD_REQUEST,
-                Json(ErrorBody {
-                    error: "invalid_query",
-                    reason,
-                }),
+                Json(ErrorBody::new("invalid_query", reason)),
+            )
+                .into_response(),
+            PullError::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "1")],
+                Json(ErrorBody::new(
+                    "busy",
+                    "the hub is serving as many pulls as it buffers at once, or as many as \
+                     one token may have; retry shortly"
+                        .to_string(),
+                )),
             )
                 .into_response(),
             PullError::Db(e) => {
@@ -188,20 +335,46 @@ pub async fn pull(State(db): State<Db>, caller: Authed, headers: HeaderMap, uri:
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|kind| kind.trim() == crate::redact::ACCEPT_VALUE);
-    match pull_page(&db, &caller.workspace, &uri, accepts_redacts).await {
-        Ok(body) => ([(CONTENT_TYPE, "application/json")], body).into_response(),
+    match pull_page(db, caller, &uri, accepts_redacts).await {
+        Ok(response) => response,
         Err(e) => e.into_response(),
     }
 }
 
-/// The response body, assembled from the stored op text.
 async fn pull_page(
-    db: &Db,
-    workspace: &str,
+    db: Db,
+    caller: Authed,
     uri: &Uri,
     accepts_redacts: bool,
-) -> Result<String, PullError> {
+) -> Result<Response, PullError> {
     let cursor = parse_query(uri)?;
+    let slot = db.pull_budget.acquire(caller.token_id, PULL_WAIT).await?;
+    // In a task of its own: a client that hangs up cancels this handler,
+    // but not the query already sent to Postgres, and the slot must last as
+    // long as the query does.
+    let page = tokio::spawn(async move {
+        let page = read_page(&db, &caller.workspace, cursor, accepts_redacts).await?;
+        Ok::<_, PullError>((page, slot))
+    });
+    let (page, slot) = page.await.expect("building a page does not panic")?;
+    let length = page.len();
+    Ok((
+        [
+            (CONTENT_TYPE, "application/json".to_string()),
+            (CONTENT_LENGTH, length.to_string()),
+        ],
+        page_body(page, slot, SEND_IDLE_TIMEOUT),
+    )
+        .into_response())
+}
+
+/// The response body, assembled from the stored op text.
+async fn read_page(
+    db: &Db,
+    workspace: &str,
+    cursor: Cursor,
+    accepts_redacts: bool,
+) -> Result<String, PullError> {
     let kinds = if cursor.only_redacts {
         Kinds::OnlyRedacts
     } else if accepts_redacts {
@@ -217,7 +390,7 @@ async fn pull_page(
     // page is the longest prefix within the cap, and never empty
     // (`n = 1`). `octet_length` of a `json` value reads its stored size.
     let rows = db
-        .reader
+        .puller
         .query(
             "SELECT h.head, p.seq, p.op
              FROM (SELECT coalesce(max(seq), 0) AS head FROM ops WHERE workspace_id = $1) AS h
@@ -267,7 +440,7 @@ async fn pull_page(
     // beyond a run of them.
     if next == cursor.since && kinds == Kinds::NoRedacts && head > cursor.since {
         let skipped: Option<i64> = db
-            .reader
+            .puller
             .query_one(
                 "SELECT max(seq) FROM (SELECT seq FROM ops
                                        WHERE workspace_id = $1 AND seq > $2
@@ -290,8 +463,78 @@ mod tests {
         let uri: Uri = format!("/w/saltline/ops{query}").parse().unwrap();
         parse_query(&uri).map_err(|e| match e {
             PullError::Query(reason) => reason,
-            PullError::Db(_) => unreachable!(),
+            _ => unreachable!(),
         })
+    }
+
+    const SOON: Duration = Duration::from_millis(50);
+
+    /// AGT-3113: a token waits for its own share, the hub's slots are
+    /// shared by all, and a slot given back goes to whoever waits.
+    #[tokio::test]
+    async fn pulls_in_flight_are_bounded_per_token_and_overall() {
+        let budget = Arc::new(PullBudget::default());
+        let mut held = Vec::new();
+        for i in 0..MAX_PULLS {
+            let token = (i / TOKEN_MAX_PULLS) as i64;
+            held.push(budget.acquire(token, SOON).await.unwrap());
+            if i + 1 == TOKEN_MAX_PULLS {
+                assert!(matches!(
+                    budget.acquire(0, SOON).await,
+                    Err(PullError::Busy)
+                ));
+            }
+        }
+        assert!(matches!(
+            budget.acquire(99, SOON).await,
+            Err(PullError::Busy)
+        ));
+        let waiting = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire(99, Duration::from_secs(5)).await.is_ok() }
+        });
+        tokio::time::sleep(SOON).await;
+        held.pop();
+        assert!(waiting.await.unwrap());
+        held.clear();
+        assert_eq!(budget.global.available_permits(), MAX_PULLS);
+        drop(budget.acquire(1, SOON).await.unwrap());
+        assert_eq!(budget.tokens.lock().unwrap().len(), 1, "idle ones go");
+
+        let busy = PullError::Busy.into_response();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[RETRY_AFTER], "1");
+        let body = axum::body::to_bytes(busy.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "busy");
+    }
+
+    /// A large page keeps its slot until it is sent, whole; one the client
+    /// stops reading gives the slot back and ends in an error, not early.
+    #[tokio::test]
+    async fn a_page_holds_its_slot_until_it_is_sent_or_stalls() {
+        let budget = PullBudget::default();
+        let free = || budget.global.available_permits();
+        let page = "x".repeat(5 * SEND_CHUNK + 7);
+
+        let slot = budget.acquire(1, SOON).await.unwrap();
+        let body = page_body(page.clone(), slot, Duration::from_secs(5));
+        tokio::time::sleep(SOON).await;
+        assert_eq!(free(), MAX_PULLS - 1);
+        let sent = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(sent, page.as_bytes());
+        tokio::time::sleep(SOON).await;
+        assert_eq!(free(), MAX_PULLS);
+
+        let slot = budget.acquire(1, SOON).await.unwrap();
+        let stalled = page_body(page, slot, SOON);
+        tokio::time::sleep(4 * SOON).await;
+        assert_eq!(free(), MAX_PULLS);
+        assert!(axum::body::to_bytes(stalled, usize::MAX).await.is_err());
+
+        let slot = budget.acquire(1, SOON).await.unwrap();
+        let _small = page_body("{}".into(), slot, Duration::from_secs(5));
+        assert_eq!(free(), MAX_PULLS);
     }
 
     #[test]

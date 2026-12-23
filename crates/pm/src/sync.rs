@@ -752,12 +752,30 @@ pub(crate) struct Item {
     pub(crate) op: Value,
 }
 
+/// How often a pull the hub is too busy to serve is tried again, and the
+/// pause before each try (the hub's `Retry-After`).
+const BUSY_RETRIES: usize = 3;
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
+
+/// `GET <route>`, a pull: tried again while the hub answers `503 busy`
+/// (AGT-3113). A refused pull read nothing and the cursor moves only with
+/// an applied page, so trying again, now or at the next sync, loses nothing.
+fn get_page(hub: &HubClient, route: &str) -> Result<(u16, String)> {
+    let mut retries = BUSY_RETRIES;
+    loop {
+        let (status, body) = hub.get(route).map_err(|e| transport(hub, e))?;
+        if retries == 0 || status != 503 || busy_reason(&body).is_none() {
+            return Ok((status, body));
+        }
+        retries -= 1;
+        std::thread::sleep(BUSY_PAUSE);
+    }
+}
+
 /// `GET /ops?since=<since>&limit=` — one page, or the sync's error for
 /// whatever the hub answered instead. `pub(crate)`: the seed's probe.
 pub(crate) fn pull_page(hub: &HubClient, since: i64) -> Result<Page> {
-    let (status, body) = hub
-        .get(&format!("ops?since={since}&limit={PAGE_LIMIT}"))
-        .map_err(|e| transport(hub, e))?;
+    let (status, body) = get_page(hub, &format!("ops?since={since}&limit={PAGE_LIMIT}"))?;
     match status {
         200 => {}
         404 => return Err(unauthorized(hub)),
@@ -861,9 +879,8 @@ fn backfill_redacts(store: &mut Store, hub: &HubClient, round: &mut Round) -> Re
     }
     let mut since = 0;
     loop {
-        let (status, body) = hub
-            .get(&format!("ops?since={since}&limit={PAGE_LIMIT}&kind=redact"))
-            .map_err(|e| transport(hub, e))?;
+        let route = format!("ops?since={since}&limit={PAGE_LIMIT}&kind=redact");
+        let (status, body) = get_page(hub, &route)?;
         let page: Page = match status {
             200 => serde_json::from_str(&body)
                 .context("the hub's redact backfill response is not a page")?,
@@ -942,18 +959,23 @@ pub(crate) fn refused(status: u16, body: &str) -> CliError {
     CliError::error(msg)
 }
 
-/// The hub's `503`: its in-flight push budget is full (`busy`, AGT-2430:
-/// nothing was stored, retry shortly), or it cannot reach its database.
+/// The reason in a `503 busy` body, or `None` for any other body.
+fn busy_reason(body: &str) -> Option<String> {
+    let detail: Value = serde_json::from_str(body).ok()?;
+    if detail.get("error").and_then(Value::as_str) != Some("busy") {
+        return None;
+    }
+    let reason = detail.get("reason").and_then(Value::as_str);
+    Some(reason.map(crate::text::inline).unwrap_or_default())
+}
+
+/// The hub's `503`: it has as many pushes (AGT-2430) or pulls (AGT-3113)
+/// in flight as it allows (`busy`: nothing was stored or served, retry
+/// shortly), or it cannot reach its database.
 pub(crate) fn unavailable(body: &str) -> CliError {
-    let detail: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    if detail.get("error").and_then(Value::as_str) == Some("busy") {
-        let reason = detail
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(crate::text::inline)
-            .unwrap_or_default();
+    if let Some(reason) = busy_reason(body) {
         return CliError::error(format!(
-            "the hub is busy and did not take the push (HTTP 503 busy: {reason}); \
+            "the hub is busy and did not take the request (HTTP 503 busy: {reason}); \
              nothing was lost, retry in a moment"
         ));
     }
@@ -1219,6 +1241,41 @@ mod tests {
             let err = check_page_next(&p, since).unwrap_err().error.to_string();
             assert!(err.contains("refusing to skip ops"), "{err}");
         }
+    }
+
+    /// AGT-3113: a pull is tried again while the hub is busy, and one that
+    /// stays busy says so. Any other `503` is reported at once.
+    #[test]
+    fn a_busy_pull_is_tried_again() {
+        use std::io::{Read, Write};
+        const BUSY: &str = r#"{"error":"busy","reason":"as many pulls"}"#;
+        const PAGE: &str = r#"{"ops":[],"next":7,"head":7}"#;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = HubClient::at(format!("http://{}", listener.local_addr().unwrap()));
+        let served = std::thread::spawn(move || {
+            let busy = (503, BUSY);
+            for (status, body) in [busy, (200, PAGE), busy, busy, busy, busy, (503, "")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                // A GET's head fits one read on loopback.
+                let _ = stream.read(&mut [0u8; 4096]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        assert_eq!(pull_page(&hub, 7).unwrap().next, 7);
+        let Err(busy) = pull_page(&hub, 7) else {
+            panic!("a page from a busy hub");
+        };
+        assert!(busy.error.to_string().contains("nothing was lost"));
+        let Err(down) = pull_page(&hub, 7) else {
+            panic!("a page from a hub that is down");
+        };
+        assert!(down.error.to_string().contains("database"));
+        served.join().unwrap();
     }
 
     /// AGT-2434: the hub's in-flight push limit answers `503 busy`; the

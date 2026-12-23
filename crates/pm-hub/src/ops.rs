@@ -159,24 +159,31 @@
 //! straight away, with `Retry-After`. One token may hold at most
 //! [`TOKEN_PUSH_BUDGET_BYTES`] of that budget, so a single client cannot
 //! keep every other client out (also `503 busy`). Reading the body is bounded by
-//! [`BODY_READ_TIMEOUT`] (`408 body_timeout`), so a stalled upload cannot
-//! keep its share forever.
+//! [`BODY_IDLE_TIMEOUT`] between two reads (AGT-3120) and
+//! [`BODY_READ_TIMEOUT`] in all (`408 body_timeout`), so a stalled upload
+//! gives its share back in seconds and a slow one cannot keep it forever.
+//! What a body parses into is bounded too (AGT-3110): the batch stops
+//! parsing at op [`MAX_BATCH_OPS`] + 1, so a body of millions of tiny
+//! elements never becomes a list many times its size.
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
-use axum::extract::{FromRequest, Request, State};
+use axum::body::Body;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use axum::response::{IntoResponse, Response};
+use http_body::Body as _;
 use pm_core::op::FieldSet;
 use pm_core::{ActorId, Hlc, MAX_FUTURE_SKEW_MS, OP_VERSION, Op, Payload};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Transaction;
@@ -202,6 +209,9 @@ const PUSH_BUDGET_UNIT: usize = 1024 * 1024;
 /// Longest a push may take to deliver its body (5 minutes: the 23 MB
 /// seed op at under 100 KB/s).
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest a push's body may go without a byte arriving (AGT-3120). A
+/// stalled upload holds its share of the budget only this long.
+pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The in-flight push budget (see the module doc): [`PUSH_BUDGET_BYTES`]
 /// shared by every push, and per token at most [`TOKEN_PUSH_BUDGET_BYTES`].
@@ -242,8 +252,38 @@ impl Drop for Reservation {
 
 #[derive(Deserialize)]
 struct Batch<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "at_most_max_ops")]
     ops: Vec<&'a RawValue>,
+}
+
+/// The batch's ops, refused at the first one over [`MAX_BATCH_OPS`]
+/// (AGT-3110) so the list never outgrows it.
+fn at_most_max_ops<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<&'de RawValue>, D::Error> {
+    struct Ops;
+    impl<'de> Visitor<'de> for Ops {
+        type Value = Vec<&'de RawValue>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an array of ops")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut ops = Vec::new();
+            while ops.len() < MAX_BATCH_OPS {
+                match seq.next_element()? {
+                    Some(op) => ops.push(op),
+                    None => return Ok(ops),
+                }
+            }
+            match seq.next_element::<IgnoredAny>()? {
+                None => Ok(ops),
+                Some(_) => Err(A::Error::custom(format_args!(
+                    "more than {MAX_BATCH_OPS} ops in one batch"
+                ))),
+            }
+        }
+    }
+    d.deserialize_seq(Ops)
 }
 
 #[derive(Serialize)]
@@ -279,7 +319,7 @@ enum Outcome {
 }
 
 /// The structured error body of every 4xx the write routes return, and
-/// of a push's `503 busy`.
+/// of a `503 busy`.
 #[derive(Serialize)]
 pub struct ErrorBody {
     error: &'static str,
@@ -311,8 +351,11 @@ enum PushError {
     Busy {
         token: bool,
     },
-    /// The body did not arrive within [`BODY_READ_TIMEOUT`].
-    BodyTimeout,
+    /// The body stalled for [`BODY_IDLE_TIMEOUT`] (`idle`), or did not
+    /// arrive within [`BODY_READ_TIMEOUT`].
+    BodyTimeout {
+        idle: bool,
+    },
     Batch(String),
     Op {
         index: usize,
@@ -438,16 +481,23 @@ impl IntoResponse for PushError {
                 )
                     .into_response();
             }
-            PushError::BodyTimeout => (
-                StatusCode::REQUEST_TIMEOUT,
-                ErrorBody::new(
-                    "body_timeout",
+            PushError::BodyTimeout { idle } => {
+                let reason = if idle {
+                    format!(
+                        "no byte of the request body arrived for {} seconds",
+                        BODY_IDLE_TIMEOUT.as_secs()
+                    )
+                } else {
                     format!(
                         "the request body did not arrive within {} seconds",
                         BODY_READ_TIMEOUT.as_secs()
-                    ),
-                ),
-            ),
+                    )
+                };
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    ErrorBody::new("body_timeout", reason),
+                )
+            }
             PushError::Batch(reason) => (
                 StatusCode::BAD_REQUEST,
                 ErrorBody {
@@ -798,7 +848,7 @@ async fn body(
     req: Request,
     budget: &Arc<PushBudget>,
     token: i64,
-) -> Result<(Bytes, Reservation), PushError> {
+) -> Result<(Vec<u8>, Reservation), PushError> {
     let announced = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -808,15 +858,33 @@ async fn body(
         return Err(PushError::TooLarge);
     }
     let permit = reserve(budget, token, announced)?;
-    let bytes = within(BODY_READ_TIMEOUT, Bytes::from_request(req, &()))
-        .await?
-        .map_err(|e| match e {
-            BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)) => {
-                PushError::TooLarge
-            }
-            e => PushError::Batch(e.body_text()),
-        })?;
+    let read = read_body(req.into_body(), announced, BODY_IDLE_TIMEOUT);
+    let bytes = within(BODY_READ_TIMEOUT, false, read).await??;
     Ok((bytes, permit))
+}
+
+/// Reads `body` to its end: 413 past [`MAX_BODY_BYTES`], 408 when nothing
+/// arrives for `idle`.
+async fn read_body(
+    mut body: Body,
+    announced: Option<usize>,
+    idle: Duration,
+) -> Result<Vec<u8>, PushError> {
+    let mut bytes = Vec::with_capacity(announced.unwrap_or(0));
+    loop {
+        let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        let frame = match within(idle, true, next).await? {
+            None => return Ok(bytes),
+            Some(frame) => frame.map_err(|e| PushError::Batch(format!("reading the body: {e}")))?,
+        };
+        // Anything but data is a trailer, which nothing here reads.
+        if let Ok(data) = frame.into_data() {
+            if bytes.len() + data.len() > MAX_BODY_BYTES {
+                return Err(PushError::TooLarge);
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
 }
 
 /// Reserves `announced` bytes (at most [`MAX_BODY_BYTES`], checked by the
@@ -853,10 +921,10 @@ fn reserve(
 }
 
 /// `fut`'s output, or `BodyTimeout` once `limit` passes.
-async fn within<F: Future>(limit: Duration, fut: F) -> Result<F::Output, PushError> {
+async fn within<F: Future>(limit: Duration, idle: bool, fut: F) -> Result<F::Output, PushError> {
     tokio::time::timeout(limit, fut)
         .await
-        .map_err(|_| PushError::BodyTimeout)
+        .map_err(|_| PushError::BodyTimeout { idle })
 }
 
 pub async fn push(State(db): State<Db>, caller: Authed, req: Request) -> Response {
@@ -875,12 +943,6 @@ async fn push_batch(db: &Db, caller: &Authed, req: Request) -> Result<Pushed, Pu
         .map_err(|_| PushError::Batch("body is not UTF-8".to_string()))?;
     let batch: Batch =
         serde_json::from_str(text).map_err(|e| PushError::Batch(format!("body: {e}")))?;
-    if batch.ops.len() > MAX_BATCH_OPS {
-        return Err(PushError::Batch(format!(
-            "{} ops in one batch; the limit is {MAX_BATCH_OPS}",
-            batch.ops.len()
-        )));
-    }
 
     // Parse everything before touching the database, and collapse
     // repeats of an op_id within the batch onto its first occurrence.
@@ -1412,15 +1474,118 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"], "busy");
 
-        let stalled = within(Duration::from_millis(20), std::future::pending::<()>()).await;
-        let timeout = stalled.unwrap_err().into_response();
-        assert_eq!(timeout.status(), StatusCode::REQUEST_TIMEOUT);
-        let body = axum::body::to_bytes(timeout.into_body(), 4096)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["error"], "body_timeout");
-        assert!(within(Duration::from_secs(5), async { 7 }).await.is_ok());
+        for (idle, reason) in [(true, "for 30 seconds"), (false, "within 300 seconds")] {
+            let pending = std::future::pending::<()>();
+            let stalled = within(Duration::from_millis(20), idle, pending).await;
+            let timeout = stalled.unwrap_err().into_response();
+            assert_eq!(timeout.status(), StatusCode::REQUEST_TIMEOUT);
+            let body = axum::body::to_bytes(timeout.into_body(), 4096)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"], "body_timeout");
+            assert!(v["reason"].as_str().unwrap().contains(reason), "{v}");
+        }
+        assert!(
+            within(Duration::from_secs(5), true, async { 7 })
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Yields its chunks, a pause before each, then ends or (`stall`) hangs.
+    struct Chunks {
+        left: Vec<axum::body::Bytes>,
+        pause: Duration,
+        sleep: Pin<Box<tokio::time::Sleep>>,
+        stall: bool,
+    }
+
+    fn chunks(left: &[&'static [u8]], pause: Duration, stall: bool) -> Body {
+        Body::new(Chunks {
+            left: left
+                .iter()
+                .rev()
+                .map(|c| axum::body::Bytes::from_static(c))
+                .collect(),
+            pause,
+            sleep: Box::pin(tokio::time::sleep(pause)),
+            stall,
+        })
+    }
+
+    impl http_body::Body for Chunks {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            use std::task::Poll;
+            if self.left.is_empty() {
+                return if self.stall {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(None)
+                };
+            }
+            std::task::ready!(self.sleep.as_mut().poll(cx));
+            let pause = self.pause;
+            self.sleep.set(tokio::time::sleep(pause));
+            let next = self.left.pop().expect("not empty");
+            Poll::Ready(Some(Ok(http_body::Frame::data(next))))
+        }
+    }
+
+    /// AGT-3120: the idle limit is on the gap between reads, not on the
+    /// whole body: a slow upload that keeps moving is read to its end.
+    #[tokio::test]
+    async fn a_stalled_body_is_given_up_and_a_slow_one_is_not() {
+        let idle = Duration::from_millis(400);
+        let slow = chunks(
+            &[b"{\"o", b"ps\"", b":[", b"]", b"}"],
+            Duration::from_millis(120),
+            false,
+        );
+        let read = read_body(slow, None, idle).await.unwrap();
+        assert_eq!(read, b"{\"ops\":[]}");
+
+        let stalled = chunks(&[b"{"], Duration::ZERO, true);
+        assert!(matches!(
+            read_body(stalled, Some(MAX_BODY_BYTES), Duration::from_millis(50)).await,
+            Err(PushError::BodyTimeout { idle: true })
+        ));
+    }
+
+    /// A body that announced no length is cut off at the limit.
+    #[tokio::test]
+    async fn an_unannounced_body_over_the_limit_is_too_large() {
+        static MIB: [u8; 1024 * 1024] = [b' '; 1024 * 1024];
+        let at = |mib: usize| chunks(&vec![&MIB[..]; mib], Duration::ZERO, false);
+        let max = MAX_BODY_BYTES / MIB.len();
+        let idle = Duration::from_secs(5);
+        assert!(read_body(at(max), None, idle).await.is_ok());
+        assert!(matches!(
+            read_body(at(max + 1), None, idle).await,
+            Err(PushError::TooLarge)
+        ));
+    }
+
+    /// AGT-3110: parsing stops at the first op over the limit. What follows
+    /// it is not even JSON, so reading on would be a different error.
+    #[test]
+    fn a_batch_stops_parsing_at_the_op_limit() {
+        let ops = |n: usize| vec!["0"; n].join(",");
+        let full = format!(r#"{{"ops":[{}]}}"#, ops(MAX_BATCH_OPS));
+        let batch: Batch = serde_json::from_str(&full).unwrap();
+        assert_eq!(batch.ops.len(), MAX_BATCH_OPS);
+        let over = format!(r#"{{"ops":[{},!!!"#, ops(MAX_BATCH_OPS + 1));
+        let Err(e) = serde_json::from_str::<Batch>(&over) else {
+            panic!("parsed a batch over the limit");
+        };
+        assert!(e.to_string().contains("more than 1000 ops"), "{e}");
+        assert!(serde_json::from_str::<Batch>(r#"{"ops":7}"#).is_err());
     }
 
     fn err_of(index: usize, raw: &str) -> (Option<String>, String) {
