@@ -40,7 +40,8 @@
 //! busy` with `Retry-After`; it has read nothing, and the client's cursor
 //! has not moved. The wait is what lets a burst of agents sharing a token
 //! sync at once. A slot is held until its page is sent, and given up when
-//! the client takes no byte for [`SEND_IDLE_TIMEOUT`].
+//! the client takes no byte for [`SEND_IDLE_TIMEOUT`] or has not taken it
+//! all within [`SEND_TIMEOUT`].
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -91,6 +92,9 @@ pub const PULL_WAIT: Duration = Duration::from_secs(5);
 /// How long a client may take no byte of its page before the hub drops
 /// the page and its slot.
 pub const SEND_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a page may take to send: `pm`'s own limit on a request, so no
+/// `pm` is still reading by then.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(300);
 /// A page is sent in pieces of this size; one no larger goes out whole.
 const SEND_CHUNK: usize = 64 * 1024;
 
@@ -193,14 +197,18 @@ fn page_body(page: String, slot: Slot, idle: Duration) -> Body {
     };
     tokio::spawn(async move {
         let _slot = slot;
-        // Copied out, so a chunk the client never reads does not keep the
-        // whole page alive.
-        for chunk in page.as_bytes().chunks(SEND_CHUNK) {
-            let sent = timeout(idle, tx.send(Bytes::copy_from_slice(chunk))).await;
-            if !matches!(sent, Ok(Ok(()))) {
-                return;
+        let send = async {
+            // Copied out, so a chunk the client never reads does not keep
+            // the whole page alive.
+            for chunk in page.as_bytes().chunks(SEND_CHUNK) {
+                let sent = timeout(idle, tx.send(Bytes::copy_from_slice(chunk))).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    return;
+                }
             }
-        }
+        };
+        // Unsent chunks make the body end in an error (`PageBody`).
+        let _ = timeout(SEND_TIMEOUT, send).await;
     });
     Body::new(body)
 }

@@ -558,7 +558,8 @@ pull pages at once, and **4** for one token
 up to 5 seconds for a slot (`PULL_WAIT`), so a burst of agents sharing a
 token is served rather than refused, and is then `503 busy`. A page's slot
 is held until the page is sent; a client that takes no byte of it for 30
-seconds (`SEND_IDLE_TIMEOUT`) has its connection closed mid-body, which it
+seconds (`SEND_IDLE_TIMEOUT`), or not all of it within 5 minutes
+(`SEND_TIMEOUT`, `pm`'s own request limit), has its connection closed mid-body, which it
 sees as a failed read (the body is shorter than its `Content-Length`).
 Neither moves the client's cursor: it asks again from the same `since`.
 `pm` tries a busy pull three more times, a second apart, before it reports
