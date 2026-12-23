@@ -717,14 +717,21 @@ pub(crate) async fn drive(
                         let _ = stdin.flush().await;
                     }
                     Some("error") => {
-                        let text = event["message"].as_str().unwrap_or("(no message)");
+                        // Printed to a terminal here or by whoever gets
+                        // `Ended::Failed`, and it can quote view source or
+                        // ticket text (AGT-3120).
+                        let text = crate::text::inline(
+                            event["message"].as_str().unwrap_or("(no message)"),
+                        );
                         match event["phase"].as_str() {
                             // Fatal: ui-leaf exits next; say why then.
-                            None => fatal = Some(text.to_string()),
+                            None => fatal = Some(text),
                             // A view that does not compile (build) or a
                             // runtime failure: surface it, it is not ours
                             // to hide.
-                            Some(phase) => eprintln!("pm: ui-leaf {phase} error: {text}"),
+                            Some(phase) => {
+                                eprintln!("pm: ui-leaf {} error: {text}", crate::text::inline(phase));
+                            }
                         }
                     }
                     Some("closed") => break false,

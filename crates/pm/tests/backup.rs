@@ -1044,3 +1044,86 @@ fn backup_erases_redacted_text_from_its_shards_and_restores_redacted() {
     assert_eq!(shown["title"], "[redacted]");
     assert_eq!(shown["comments"][0]["body"], "[redacted]");
 }
+
+/// AGT-3120: a restore creates the workspace directory (and any parent)
+/// owner-only, as `pm init` does.
+#[cfg(unix)]
+#[test]
+fn restore_creates_an_owner_only_workspace_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let sb = Sandbox::initialized();
+    sb.new_ticket("first");
+    let remote = RemoteBackup::new();
+    let work = remote.work.to_str().unwrap();
+    assert_ok(&sb.pm(&["backup", "--to", work]));
+
+    let parent = sb.home.path().join("restored");
+    let ws = parent.join("ws");
+    let args = ["backup", "--restore", work, "--workspace"];
+    assert_ok(&sb.pm(&[&args[..], &[ws.to_str().unwrap()]].concat()));
+    assert_eq!(mode(&parent), 0o700);
+    assert_eq!(mode(&ws), 0o700);
+    assert_eq!(mode(&ws.join("pm.sqlite")), 0o600);
+}
+
+/// AGT-3120: the push goes to the branch's upstream, else `origin`, else
+/// the only remote; never to whichever is listed first.
+#[test]
+fn backup_picks_its_remote_deliberately() {
+    let sb = Sandbox::initialized();
+    sb.new_ticket("first");
+    let remote = RemoteBackup::new();
+    let work = remote.work.to_str().unwrap().to_string();
+    let git_ok = |args: &[&str]| {
+        let out = git(&remote.work, args);
+        assert_ok(&out);
+        stdout(&out).trim().to_string()
+    };
+    let backup = || sb.pm(&["backup", "--to", &work, "--json"]);
+    // `another` sorts, and is listed, before `origin`.
+    let other = remote._root.path().join("other.git");
+    let other = other.to_str().unwrap();
+    git_ok(&["init", "--quiet", "--bare", other]);
+    git_ok(&["remote", "add", "another", other]);
+    assert_eq!(json(&backup())["remote"], "origin");
+
+    let key = format!(
+        "branch.{}.remote",
+        git_ok(&["symbolic-ref", "--short", "HEAD"])
+    );
+    git_ok(&["config", &key, "another"]);
+    sb.new_ticket("second");
+    let second = json(&backup());
+    assert_eq!(second["remote"], "another");
+
+    // An upstream that is not a remote, or several remotes with nothing to
+    // choose by, stops before anything is written.
+    let head = git_ok(&["rev-parse", "HEAD"]);
+    sb.new_ticket("third");
+    git_ok(&["config", &key, "gone"]);
+    let out = backup();
+    assert_code(&out, 1);
+    assert!(stderr(&out).contains("'gone'"), "{}", stderr(&out));
+    git_ok(&["config", "--unset", &key]);
+    git_ok(&["remote", "rename", "origin", "mirror"]);
+    // `remote rename` moves branch config along; drop any it wrote.
+    let _ = git(&remote.work, &["config", "--unset", &key]);
+    let out = backup();
+    assert_code(&out, 1);
+    assert!(
+        stderr(&out).contains("several remotes (another, mirror)")
+            && stderr(&out).contains(&format!("config {key} <remote>")),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(git_ok(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git_ok(&["status", "--porcelain"]), "");
+
+    git_ok(&["remote", "remove", "another"]);
+    let v = json(&backup());
+    assert_eq!(v["remote"], "mirror");
+    assert_eq!(v["pushed"], true);
+    // The refused runs recorded nothing: "third" is still to be backed up.
+    assert_eq!(v["ops_appended"], second["ops_appended"], "{v}");
+}

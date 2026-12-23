@@ -32,6 +32,9 @@ pub(crate) mod prose;
 mod report;
 mod vault;
 
+#[cfg(test)]
+pub(crate) use self::vault::quote_bare_scalars;
+
 use std::path::Path;
 use std::time::Instant;
 

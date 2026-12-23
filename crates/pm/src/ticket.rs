@@ -192,13 +192,26 @@ impl Filter {
     }
 }
 
-/// Every ticket file in dir and its subfolders.
+/// Every ticket file in dir and its subfolders. `dir` itself may be a
+/// symbolic link; one below it is skipped with a warning, never followed
+/// (AGT-3120), as `pm import vault` does: it could lead out of the vault
+/// or loop.
 pub fn load_dir(dir: &Path) -> anyhow::Result<Vec<Ticket>> {
     let mut tickets = Vec::new();
     let entries = std::fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))?;
     for entry in entries {
-        let path = entry?.path();
-        if path.is_dir() {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading {}", path.display()))?;
+        if kind.is_symlink() {
+            let shown = path.display().to_string();
+            eprintln!(
+                "warning: skipping symbolic link {}",
+                crate::text::inline(&shown)
+            );
+        } else if kind.is_dir() {
             tickets.extend(load_dir(&path)?);
         } else if path.extension().is_some_and(|e| e == "md") {
             match Ticket::load(&path) {

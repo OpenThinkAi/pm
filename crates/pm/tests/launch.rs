@@ -27,7 +27,7 @@ env > "$rec/env"
 IFS= read -r config
 printf '%s\n' "$config" > "$rec/config.json"
 if [ "$FAKE_UI_LEAF_MODE" = fail ]; then
-  echo '{"version":"1","type":"error","message":"fake: view failed to compile"}'
+  echo '{"version":"1","type":"error","message":"fake: view failed to compile\\u001b]0;pwned\\u0007\\nforged line"}'
   exit 1
 fi
 echo '{"version":"1","type":"ready","url":"http://127.0.0.1:45678","port":45678}'
@@ -718,12 +718,18 @@ fn a_mount_that_fails_before_ready_falls_back_to_the_editor() {
         stderr.contains("could not open AGT-1") && stderr.contains("failed to compile"),
         "{stderr}"
     );
+    // ui-leaf's text reaches the terminal without its escapes (AGT-3120).
+    let clean =
+        |s: &str| s.contains("compile]0;pwned forged line") && !s.contains(['\u{1b}', '\u{7}']);
+    assert!(clean(&stderr), "{stderr:?}");
     assert_eq!(sb.editor_runs(), 1);
 
     // pm app has no editor to fall back to: exit 1 with the reason.
     let out = sb.run(&["app"], &[("FAKE_UI_LEAF_MODE", "fail")]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("failed to compile"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to compile"));
+    assert!(clean(&stderr), "{stderr:?}");
 }
 
 #[test]

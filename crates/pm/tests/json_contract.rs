@@ -1524,6 +1524,36 @@ fn legacy_ticket_verbs_ignore_the_json_flag() {
     assert!(stdout(&out).contains("AGT-1"), "{}", stdout(&out));
 }
 
+/// AGT-3120: a link inside the vault is never followed, whether it leads
+/// to a file or a folder outside it or back up to a parent.
+#[cfg(unix)]
+#[test]
+fn ticket_list_skips_symbolic_links() {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    let (dir, outside) = (sb.path("vault"), sb.path("outside"));
+    for (path, id) in [(&dir, 1), (&outside, 2)] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join(format!("AGT-{id}.md")),
+            format!("---\nid: AGT-{id}\ntitle: T\nstate: triage\npriority: medium\n---\n"),
+        )
+        .unwrap();
+    }
+    symlink(&outside, dir.join("folder")).unwrap();
+    symlink(outside.join("AGT-2.md"), dir.join("file.md")).unwrap();
+    symlink(&dir, dir.join("loop")).unwrap();
+    symlink(&dir, sb.path("alias")).unwrap();
+
+    for root in ["vault", "alias"] {
+        let out = sb.pm(&["ticket", "list", sb.path(root).to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_eq!(stdout(&out).matches("AGT-1").count(), 1, "{}", stdout(&out));
+        assert!(!stdout(&out).contains("AGT-2"), "{}", stdout(&out));
+        assert_eq!(stderr(&out).matches("skipping symbolic link").count(), 3);
+    }
+}
+
 /// Exercises the AGT-1339-review fix directly: `pm status --json`'s
 /// `states` is an ordered array in workflow order, never a map (whose keys
 /// would sort alphabetically — `triage` was already in front of

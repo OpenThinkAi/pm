@@ -320,7 +320,7 @@ pub(crate) fn render_ticket(
         put("linear", scalar(l));
     }
     if let Some(nb) = &t.not_before {
-        put("not-before", nb.date.clone());
+        put("not-before", scalar(&nb.date));
     }
 
     let parked_reason = t
@@ -492,8 +492,7 @@ pub(crate) fn scalar(s: &str) -> String {
     let needs_quotes = s != s.trim()
         || s.contains(": ")
         || s.contains(" #")
-        || s.contains('\n')
-        || s.contains('\t')
+        || s.contains(needs_escape)
         || s.ends_with(':')
         || matches!(
             first,
@@ -547,6 +546,14 @@ fn looks_like_non_string(s: &str) -> bool {
         || s.starts_with("0o")
 }
 
+/// A character a YAML reader would take as a line break, reject or drop
+/// if it stood in a scalar as itself: the C0 and C1 controls, the Unicode
+/// line separators and a byte order mark (AGT-3120).
+fn needs_escape(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}')
+}
+
+/// A double-quoted scalar, every [`needs_escape`] character escaped.
 fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -555,7 +562,9 @@ fn quoted(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if needs_escape(c) => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             c => out.push(c),
         }
     }
@@ -749,11 +758,32 @@ mod tests {
         assert_eq!(scalar(""), "\"\"");
         assert_eq!(scalar("`pm` verb"), "\"`pm` verb\"");
         assert_eq!(flow_scalar("a, b"), "\"a, b\"");
+        assert_eq!(scalar("2026-10-01"), "2026-10-01");
+        assert_eq!(scalar("a\rb"), "\"a\\rb\"");
+        assert_eq!(scalar("\u{1b}[2J"), "\"\\u001b[2J\"");
         assert_eq!(
             yaml_value(&json!({"k": ["a", 1, null], "n": 2})),
             "{ k: [a, 1, null], n: 2 }"
         );
         assert_eq!(yaml_value(&Value::Null), "");
+    }
+
+    /// Every control character reads back as itself, through the same
+    /// steps an import takes (AGT-3120).
+    #[test]
+    fn control_characters_round_trip_through_yaml() {
+        for c in (0..0xa0)
+            .chain([0x2028, 0x2029, 0xfeff])
+            .filter_map(char::from_u32)
+        {
+            let value = format!("a{c}state: done{c}");
+            let text = format!("title: {}\n", scalar(&value));
+            assert_eq!(text.lines().count(), 1, "{c:?}: {text:?}");
+            let mut findings = Default::default();
+            let text = crate::import::quote_bare_scalars(&text, "t.md", &mut findings);
+            let back: Value = crate::yaml::from_str(&text).unwrap();
+            assert_eq!(back, json!({ "title": value }), "{c:?}: {text:?}");
+        }
     }
 
     #[test]
@@ -767,9 +797,8 @@ mod tests {
         assert!(!ends_with_comments_section(""));
     }
 
-    #[test]
-    fn marker_lines_use_the_vaults_idioms() {
-        let mut t = pm_core::Ticket {
+    fn ticket() -> pm_core::Ticket {
+        pm_core::Ticket {
             id: ulid::Ulid::new(),
             number: Some(1),
             title: "t".into(),
@@ -804,7 +833,12 @@ mod tests {
                 until: PARKED_FOREVER.into(),
             }),
             ext: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn marker_lines_use_the_vaults_idioms() {
+        let mut t = ticket();
         assert_eq!(
             marker_lines(&t, Some("until AGT-1236 is done.")),
             [
@@ -825,5 +859,37 @@ mod tests {
             marker_lines(&t, None)[2..],
             ["⚠ NEEDS-HUMAN: Matt signs off", "parked: 2026-11-01"]
         );
+    }
+
+    /// A synced `not-before` is any string; one with a line break must not
+    /// add a frontmatter field of its own (AGT-3120).
+    #[test]
+    fn a_hostile_not_before_date_stays_one_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("pm.sqlite")).unwrap();
+        let ws = Workspace {
+            id: ulid::Ulid::new(),
+            prefix: "AGT".into(),
+            states: vec![pm_core::State {
+                name: "triage".into(),
+                category: pm_core::StateCategory::Unstarted,
+                position: 0,
+            }],
+            gate_labels: Default::default(),
+            model_labels: Default::default(),
+            template_sections: Vec::new(),
+            stale_days: 30,
+            docs_owned_by: Default::default(),
+        };
+        for date in ["2026-10-01", "2026-10-01\rowner: eve\nstate: done"] {
+            let mut t = ticket();
+            t.not_before = Some(pm_core::NotBefore { date: date.into() });
+            let text = render_ticket(&ws, &store, &t, false).unwrap().text;
+            let (fm, _) = crate::batch::split_frontmatter(&text).unwrap();
+            let fm: Value = crate::yaml::from_str(fm).unwrap();
+            assert_eq!(fm["not-before"], date, "{text}");
+            assert_eq!(fm["state"], "triage", "{text}");
+            assert!(fm.get("owner").is_none(), "{text}");
+        }
     }
 }
