@@ -93,7 +93,8 @@ pub enum ProjectCmd {
         #[arg(required = true, value_name = "KEY=VALUE")]
         assignments: Vec<String>,
     },
-    /// Refuses while the project still has tickets or child projects (FK)
+    /// Refuses while the project still has tickets or child projects (FK); its documents' text
+    /// stays in the log until `pm project redact`
     Delete { id: String },
     /// Erase a project document for good: its text and whole edit history (the design doc, or
     /// --doc NAME); a redact op that syncs to the hub and every replica
@@ -102,6 +103,9 @@ pub enum ProjectCmd {
         /// A named document instead of the design doc
         #[arg(long, value_name = "NAME")]
         doc: Option<String>,
+        /// Erase it from deleted projects of this id, when a live project uses the id again
+        #[arg(long)]
+        deleted: bool,
     },
     /// Named documents beyond the design doc
     Doc {
@@ -175,7 +179,9 @@ pub fn run(ctx: &Ctx<'_>, cmd: ProjectCmd) -> Result<()> {
         ProjectCmd::Edit { id, view, .. } => edit(ctx, &id, view),
         ProjectCmd::Set { id, assignments } => set(ctx, &id, &assignments),
         ProjectCmd::Delete { id } => delete(ctx, &id),
-        ProjectCmd::Redact { id, doc } => crate::redact::project_doc(ctx, &id, doc.as_deref()),
+        ProjectCmd::Redact { id, doc, deleted } => {
+            crate::redact::project_doc(ctx, &id, doc.as_deref(), deleted)
+        }
         ProjectCmd::Doc { cmd } => match cmd {
             ProjectDocCmd::Add {
                 id,
@@ -655,7 +661,7 @@ fn delete(ctx: &Ctx<'_>, id: &str) -> Result<()> {
     } else {
         println!("deleted {}", crate::text::inline(id));
     }
-    Ok(())
+    crate::redact::warn_deleted_text(&store, id, "")
 }
 
 // --------------------------------------------------------------- doc add

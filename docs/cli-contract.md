@@ -1212,11 +1212,13 @@ op's content is dropped 30 days after its refusal, on the next pull).
   <reason>`; see `pm sync` §Quarantine). With `--prune-quarantine` the
   report is preceded by `pruned the content of N refused op(s) in the sync
   quarantine`.
-- `unredacted` (AGT-2427): a redact rewrites its targets when either
-  lands, so this is `0` unless the log was edited behind pm's back; then a
+- `unredacted` (AGT-2427): a redact rewrites its targets, in the log and
+  in the sync quarantine, when either lands, so this is `0` unless the log
+  was edited behind pm's back or a build before AGT-3107 quarantined a
+  target that arrived after its redact; then a
   `redaction` line names the count, the database is unhealthy, and
   `--rebuild` erases the text again (the replay always re-applies every
-  redact in the log first).
+  redact first).
 
 ### `pm archive [ID]...`
 
@@ -1636,7 +1638,10 @@ No flags beyond the globals.
 Commits a `project.delete` tombstone op (AGT-1386): permanent, syncs like
 any op, and removes the project row with its documents (the log keeps every
 op; the slug can later be re-created as a new project). `pm doctor
---rebuild` reproduces the deletion from the tombstone.
+--rebuild` reproduces the deletion from the tombstone. Deleting does not
+erase: when a document's text remains in the log, stderr names the
+documents and the `pm project redact` that erases them, which works after
+the delete too (AGT-3119).
 
 - Exit `1`: the project still has tickets or child projects (a foreign
   key refusal, not a cascade).
@@ -1645,14 +1650,22 @@ op; the slug can later be re-created as a new project). `pm doctor
 
 ### `pm project redact <ID>`
 
-Flags: `--doc <NAME>` (a named document instead of the design doc).
+Flags: `--doc <NAME>` (a named document instead of the design doc),
+`--deleted` (see below).
 
 Erases the document's text and its whole edit history for good
 (AGT-2427): one `redact` op naming every `body.edit` of the document,
 applied as `pm redact` applies one (see there). The document then reads
 empty; a later `pm project edit` starts it afresh.
 
-- Exit `3`: unknown project, or no such document.
+A deleted project's documents can still be erased (AGT-3119). `<ID>` means
+the live project when there is one, else every deleted project of that id.
+When the id was deleted and then re-created, `--deleted` picks the deleted
+ones; without it only the live project's document is erased, and stderr
+says if a deleted one still has text.
+
+- Exit `3`: unknown project, no such document, or `--deleted` when no
+  project of that id was deleted.
 - `--json`: `{"schema": 1, "project": "id", "doc": "design" | "NAME",
   "redacted": <ops erased by this call>}`.
 

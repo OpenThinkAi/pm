@@ -23,7 +23,7 @@ previous value stays in the history.
 | --- | --- |
 | The op log (`pm.sqlite` on every replica) | Every op ever written: titles, comments, hold reasons, field values, including those of deleted records and superseded values. The database (and its `-wal`/`-shm`) is owner-only (`0600`; an older one is narrowed when opened), in a `0700` directory when `pm init` creates it (AGT-2434). |
 | Loro body history (same database) | Ticket bodies and project docs are Loro documents. Text you removed from a body is still in the document's causal history and in every replica's copy of it. |
-| The hub (Postgres `ops` table) | The same ops, for every workspace synced to it. Hub-side admin deletes of tokens or workspaces are separate from op content. |
+| The hub (Postgres `ops` table) | The same ops, for every workspace synced to it. The hub has no command that deletes a workspace or its ops: `pm-hub token revoke` only stops a token from authenticating. |
 | Git backups (`pm backup`) | Op shards (`ops/<prefix>/*.jsonl`) committed to the backup repo, so git history keeps every version of every shard, for as long as that repo and its clones exist. |
 | Exports (`pm export md`) | Plain files of current, non-deleted state, owner-only (`0600` files in `0700` directories, AGT-1482). Already-written export files and any git history of them keep old content until you remove them yourself. |
 | Sync quarantine (same database) | Pulled ops a replica refused (AGT-1467). A refused op's content is dropped 30 days after its refusal, or at once with `pm doctor --prune-quarantine` (AGT-1482); one refused for its size is never stored (AGT-2434); its op id, hub seq, kind, entity and reason stay. The database overwrites deleted content (`secure_delete`), so dropped content does not linger in free pages. Parked ops keep theirs until they land or are refused: after 32 retries, or once the hub log has moved 10,000 sequence numbers past them (AGT-2457, `pm_store::PARK_HORIZON_SEQS`), so parked rows stay bounded. |
@@ -34,7 +34,7 @@ Removing data from one place does not remove it from the others.
 ## How to erase data: redaction (AGT-2427)
 
 `pm redact <ID>` erases a ticket's text; `pm project redact <ID>` a
-project document's. Pick what to erase:
+project document's, before or after the project is deleted. Pick what to erase:
 
 ```sh
 pm redact AGT-12 --comment 2          # the 2nd comment, as `pm show` numbers them
@@ -43,6 +43,7 @@ pm redact AGT-12 --description        # the description and its whole edit histo
 pm redact AGT-12 --all                # all of the above, every comment included
 pm redact AGT-12 --op <OP-ID>         # one op from `pm log AGT-12 --json`
 pm project redact pm --doc notes      # a named doc (default: the design doc)
+pm project redact pm --deleted        # a deleted project's, if `pm` is in use again
 ```
 
 Each writes one `redact` op naming the ops whose text goes. Every copy
@@ -63,7 +64,7 @@ Where it reaches:
 | Other replicas on pm 0.4.0 or later | Erased on their next `pm sync`, in whatever order the redact and the redacted ops reach them. |
 | Replicas still on pm 0.3.0 or earlier | **Not erased.** They cannot read a redact, so the hub leaves redacts out of what it sends them; they keep any text they had already pulled (anything they pull afterwards arrives erased). When such a replica upgrades, its first `pm sync` fetches every redact once and erases the text. Upgrade every machine, or treat its copy as still holding the text. |
 | Git backups (`pm backup`) | The next `pm backup` rewrites the redacted ops' lines in the shards, so that commit and later ones no longer hold the text. **Every earlier commit still does**, in the backup repo and in every clone of it. Erasing it there is a manual history rewrite (below). |
-| Exports (`pm export md`) | Files written before the redaction keep the text until you re-export or delete them. |
+| Exports (`pm export md`) | Files written before the redaction keep the text until they are overwritten or deleted. Re-exporting is not enough on its own: the file name comes from the title, so after a title is redacted the export writes a new file and leaves the old one, title and all. Delete the old files, or export into an empty directory. |
 | Hub database backups, disk snapshots, Time Machine | Whatever they captured before the redaction. Out of pm's reach. |
 
 Who may redact: anyone who can write to the workspace may redact on their
@@ -78,8 +79,9 @@ before anyone uses `pm redact`; an older hub cannot store the op, so
 error saying to upgrade it.
 
 What a redaction does not cover: label names, project titles, workflow
-state names, `ext` values, waiver reasons and actor ids are not erased by
-any `pm redact` flag. Neither are the redact op itself (it names op ids,
+state names, `source` (type, url and id), `repo`, `linked-github`,
+`linked-pr`, `linear`, `ext` values, waiver reasons and actor ids are not
+erased by any `pm redact` flag. Neither are the redact op itself (it names op ids,
 never text) or the fact that the redacted ops existed, who wrote them and
 when.
 

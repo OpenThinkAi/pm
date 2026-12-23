@@ -503,6 +503,90 @@ fn doctor_survives_a_deleted_project_that_had_document_edits() {
     assert_eq!(v["rebuilt"]["tables"], serde_json::json!([]));
 }
 
+/// Every op payload in the workspace's log, one string.
+fn log_text(sb: &Sandbox) -> String {
+    let ops = sb.store().ops_since(0).unwrap();
+    ops.iter()
+        .map(|(_, op)| match &op.payload {
+            pm_core::Payload::BodyEdit(e) => String::from_utf8_lossy(&e.update).into_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// AGT-3119: deleting a project leaves its documents' text in the log;
+/// `pm project redact` still reaches it, for every deleted project of a
+/// reused id and without touching the live one unless asked.
+#[test]
+fn a_deleted_projects_documents_can_still_be_redacted() {
+    let sb = Sandbox::initialized();
+    let create = |design: &str, notes: Option<&str>| {
+        assert_ok(&sb.pm(&["project", "new", "pm", "--title", "pm"]));
+        let file = sb.fixture("design.md", design);
+        let file = file.to_str().unwrap();
+        assert_ok(&sb.pm(&["project", "edit", "pm", "--from-file", file]));
+        if let Some(notes) = notes {
+            let file = sb.fixture("notes.md", notes);
+            let file = file.to_str().unwrap();
+            assert_ok(&sb.pm(&["project", "doc", "add", "pm", "notes", "--from-file", file]));
+        }
+    };
+    assert_code(&sb.pm(&["project", "redact", "pm"]), 3);
+
+    create("alphasecret\n", Some("notesecret\n"));
+    let out = sb.pm(&["project", "delete", "pm"]);
+    assert_ok(&out);
+    let hint = stderr(&out);
+    assert!(hint.contains("design, notes"), "{hint}");
+    assert!(
+        hint.contains("`pm project redact pm --doc <NAME>`"),
+        "{hint}"
+    );
+    create("bravosecret\n", None);
+    assert_ok(&sb.pm(&["project", "delete", "pm"]));
+
+    // No live project: both deleted ones' design docs go, notes stay.
+    let v = json(&sb.pm(&["project", "redact", "pm", "--json"]));
+    assert_eq!(v["redacted"], 2, "{v}");
+    let text = log_text(&sb);
+    assert!(!text.contains("alphasecret") && !text.contains("bravosecret"));
+    assert!(text.contains("notesecret"));
+    let out = sb.pm(&["project", "redact", "pm", "--doc", "nope"]);
+    assert_code(&out, 3);
+    assert!(
+        stderr(&out).contains("no document 'nope'"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The id is in use again: the live project is what it means, and the
+    // deleted one is named on stderr and reached with --deleted.
+    create("livesecret\n", Some("livenotes\n"));
+    let out = sb.pm(&["project", "redact", "pm"]);
+    assert_ok(&out);
+    assert!(
+        stderr(&out).contains("pm --deleted --doc <NAME>"),
+        "{}",
+        stderr(&out)
+    );
+    let text = log_text(&sb);
+    assert!(!text.contains("livesecret") && text.contains("notesecret"));
+    let args = ["project", "redact", "pm", "--doc", "notes", "--deleted"];
+    assert_ok(&sb.pm(&args));
+    let text = log_text(&sb);
+    assert!(!text.contains("notesecret") && text.contains("livenotes"));
+    assert!(stdout(&sb.pm(&args)).contains("nothing left to redact"));
+    let out = sb.pm(&["project", "redact", "pm", "--doc", "notes"]);
+    assert_ok(&out);
+    assert!(!stderr(&out).contains("--deleted"), "{}", stderr(&out));
+
+    assert_ok(&sb.pm(&["doctor"]));
+    // Nothing left to say when a project never had text.
+    assert_ok(&sb.pm(&["project", "new", "empty", "--title", "e"]));
+    assert_code(&sb.pm(&["project", "redact", "empty", "--deleted"]), 3);
+    assert_eq!(stderr(&sb.pm(&["project", "delete", "empty"])), "");
+}
+
 #[test]
 fn project_new_rejects_path_shaped_ids_with_usage_exit_and_accepts_live_ones() {
     let sb = Sandbox::initialized();

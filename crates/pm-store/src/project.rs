@@ -128,6 +128,36 @@ impl Store {
         }
     }
 
+    /// Every document ever bound to a deleted project called `project`, as
+    /// `(name, id)` with `None` for the design doc (AGT-3119). Deleting a
+    /// project drops its rows, so [`Store::design_doc_id`] and
+    /// [`Store::named_doc_id`] no longer know them, but its documents'
+    /// edits stay in the log and a redact still has to reach them. A slug
+    /// can be deleted and re-created more than once: this covers every
+    /// deleted holder and never the live one.
+    pub fn deleted_project_docs(&self, project: &str) -> Result<Vec<(Option<String>, Ulid)>> {
+        let rows: Vec<(Option<String>, String)> = self
+            .conn
+            .prepare(
+                "SELECT o.name, o.doc_id
+                 FROM project_doc_owner AS o JOIN project_view AS v ON v.project = o.project
+                 WHERE json_extract(v.view, '$.slug.value') = ?1
+                   AND json_extract(v.view, '$.deleted_at') IS NOT NULL
+                 ORDER BY o.name, o.doc_id",
+            )?
+            .query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.into_iter()
+            .map(|(name, id)| Ok((name, ulid("project_doc_owner.doc_id", &id)?)))
+            .collect()
+    }
+
+    /// Whether a deleted project was called `project` (a live one may be
+    /// called that again).
+    pub fn is_deleted_project(&self, project: &str) -> Result<bool> {
+        crate::config::project_tombstoned(&self.conn, project)
+    }
+
     /// `pm project doc add` (AC3): creates an empty named document with a
     /// fresh id — a `project.doc_add` op under `actor` (AGT-1413) — and
     /// returns the id; the caller commits the first `body.edit` against it
