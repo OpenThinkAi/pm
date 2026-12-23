@@ -27,6 +27,15 @@
 //! [`Views::fold_judging`]), so a claim cannot be bypassed by writing the
 //! assignee directly.
 //!
+//! **An admitted claim takes effect (AGT-3111).** Admission goes by
+//! arrival, but the write it admits lands by stamp ([`apply`] is LWW), and a
+//! client may stamp up to a day ahead. So a claim, or a judged assignee
+//! write, must also be stamped later than every register it sets
+//! ([`takes_effect`]); one that is not would be acknowledged and then lose,
+//! leaving the ticket free or in someone else's hands. It is refused as
+//! `stale_stamp`: the client pulls the later write, which moves its clock
+//! past it, and tries again.
+//!
 //! **Seed mode admits every claim.** While a workspace is seeding
 //! (`seeded_at IS NULL`, see `numbers`) the log being uploaded is
 //! history: each claim in it was admitted by the then-authority (the
@@ -107,7 +116,9 @@ pub struct Rejection {
     /// `not_unstarted`, `already_assigned` or `deleted` for a claim (or a
     /// bound token's assignment); `held_by_another` for a bound token's
     /// unassign or transition out of a started state on a ticket held by
-    /// an actor it may not act as (AGT-2428).
+    /// an actor it may not act as (AGT-2428). `stale_stamp` for a claim or
+    /// assignment on a ticket that is free, but whose registers hold a
+    /// later stamp than its own (AGT-3111).
     pub code: &'static str,
     /// [`ClaimRejected`]'s message, as `pm claim --json` reports it.
     pub reason: String,
@@ -311,8 +322,13 @@ impl Views {
                     }
                     _ => false,
                 };
-                if judged && let Err(reason) = view.claim_admissible(&states) {
-                    return Ok(Verdict::Rejected(rejection(view, reason)));
+                if judged {
+                    if let Err(reason) = view.claim_admissible(&states) {
+                        return Ok(Verdict::Rejected(rejection(view, reason)));
+                    }
+                    if let Err(rejected) = takes_effect(view, op) {
+                        return Ok(Verdict::Rejected(rejected));
+                    }
                 }
                 if let Some(binding) = bound
                     && let Err(rejected) = release_admissible(view, &states, op, binding)
@@ -499,6 +515,28 @@ fn release_admissible(
             view.state.value
         ),
     })
+}
+
+/// Whether an admissible claim or assignee write would win the registers it
+/// sets (AGT-3111): the assignee, and for a claim the state. `Lww::set`
+/// drops a write that is not later than the one it would replace.
+fn takes_effect(view: &TicketView, op: &Op) -> Result<(), Rejection> {
+    let state = match &op.payload {
+        Payload::Claim(_) => view.state.stamp.as_ref(),
+        _ => None,
+    };
+    match view.assignee.stamp.as_ref().max(state) {
+        Some(held) if *held >= op.stamp() => Err(Rejection {
+            taken_by: None,
+            at: held.hlc,
+            state: view.state.value.clone(),
+            code: "stale_stamp",
+            reason: "nobody holds the ticket, but it was last changed at a later stamp than \
+                     this write's, which would be lost; run `pm sync` and try again"
+                .to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// A stored entity id; the push path wrote only valid ones.
@@ -781,6 +819,89 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn assign(ticket: Ulid, wall_ms: u64, actor: &str) -> Op {
+        op(
+            ticket,
+            wall_ms,
+            actor,
+            Payload::FieldSet(FieldSet::Assignee(Some(ActorId::new(actor)))),
+        )
+    }
+
+    /// AGT-3111: a claim is admitted only if it would take effect. One
+    /// stamped at or before the write that last set the state or the
+    /// assignee is refused, leaves no trace, and passes once stamped later.
+    #[test]
+    fn a_claim_older_than_the_registers_it_sets_is_stale() {
+        let agents = ActorBinding::Patterns(vec!["claude:*".into()]);
+        let free = |o: Op| {
+            let (mut views, _) = configured();
+            views.fold(&create(o.entity, 10, "triage"), true).unwrap();
+            assert_eq!(
+                views.fold_judging(&o, true, Some(&agents)).unwrap(),
+                Verdict::Folded
+            );
+            views
+        };
+        let t = Ulid::new();
+        for ahead in [
+            unassign(t, 90, "claude:b"),
+            transition(t, 90, "claude:b", "triage"),
+        ] {
+            let mut views = free(ahead.clone());
+            for wall_ms in [20, 90] {
+                // At 90 the actors break the tie: `claude:a` sorts first.
+                match views.fold(&claim(t, wall_ms, "claude:a"), true).unwrap() {
+                    Verdict::Rejected(r) => {
+                        assert_eq!((r.code, r.taken_by), ("stale_stamp", None));
+                        assert_eq!((r.at, r.state.as_str()), (Hlc::new(90, 0), "triage"));
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(views.assignee(t), None);
+            assert_eq!(views.tickets[&t].state.value, "triage");
+            assert_eq!(
+                views.fold(&claim(t, 91, "claude:a"), true).unwrap(),
+                Verdict::Folded
+            );
+            assert_eq!(views.assignee(t), Some(&ActorId::new("claude:a")));
+            // Taken is still taken, whatever the stamp.
+            assert!(matches!(
+                views.fold(&claim(t, 20, "claude:c"), true).unwrap(),
+                Verdict::Rejected(Rejection {
+                    code: "not_unstarted",
+                    ..
+                })
+            ));
+        }
+        // An assignment sets the assignee only, so only that stamp counts;
+        // restating it later or earlier is not judged; nor is anything in a
+        // seed.
+        let mut views = free(unassign(t, 90, "claude:b"));
+        assert!(matches!(
+            views
+                .fold_judging(&assign(t, 20, "claude:a"), true, Some(&agents))
+                .unwrap(),
+            Verdict::Rejected(Rejection {
+                code: "stale_stamp",
+                ..
+            })
+        ));
+        let mut views = free(transition(t, 90, "claude:b", "triage"));
+        for o in [assign(t, 20, "claude:a"), assign(t, 15, "claude:a")] {
+            assert_eq!(
+                views.fold_judging(&o, true, Some(&agents)).unwrap(),
+                Verdict::Folded
+            );
+        }
+        let mut views = free(unassign(t, 90, "claude:b"));
+        assert_eq!(
+            views.fold(&claim(t, 20, "claude:a"), false).unwrap(),
+            Verdict::Folded
+        );
     }
 
     fn transition(ticket: Ulid, wall_ms: u64, actor: &str, to: &str) -> Op {
