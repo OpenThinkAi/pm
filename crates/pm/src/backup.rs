@@ -208,6 +208,53 @@ fn ensure_git_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The remote `pm backup` pushes `dir` to (AGT-3120): the one the checked
+/// out branch tracks, else `origin`, else the only one. `None` without any
+/// remote. A backup is the whole workspace, so it is never sent to a
+/// remote picked by its place in a list.
+fn push_remote(dir: &Path) -> Result<Option<String>> {
+    let listed = run_git(dir, &["remote"])?;
+    let remotes: Vec<&str> = listed.lines().collect();
+    if remotes.is_empty() {
+        return Ok(None);
+    }
+    // `symbolic-ref`, not `rev-parse`: it names a branch with no commit yet.
+    // A detached HEAD has no branch, and so no upstream.
+    let head = ["symbolic-ref", "--quiet", "--short", "HEAD"];
+    let mut set_upstream = String::from("set the branch's upstream");
+    if git_ok(dir, &head)? {
+        let key = format!("branch.{}.remote", run_git(dir, &head)?);
+        if git_ok(dir, &["config", "--get", &key])? {
+            let tracked = run_git(dir, &["config", "--get", &key])?;
+            if remotes.contains(&tracked.as_str()) {
+                return Ok(Some(tracked));
+            }
+            // `.` is a branch tracking another local branch.
+            if tracked != "." {
+                return Err(CliError::error(format!(
+                    "{}: {key} is '{tracked}', which is not one of its remotes ({}); \
+                     nothing was backed up",
+                    dir.display(),
+                    remotes.join(", ")
+                )));
+            }
+        }
+        set_upstream = format!("run `git -C {} config {key} <remote>`", dir.display());
+    }
+    if remotes.contains(&"origin") {
+        return Ok(Some("origin".to_string()));
+    }
+    match remotes[..] {
+        [only] => Ok(Some(only.to_string())),
+        _ => Err(CliError::error(format!(
+            "{} has several remotes ({}), none called origin, and its branch tracks none of them, \
+             so pm cannot tell where to push; nothing was backed up. To choose one, {set_upstream}",
+            dir.display(),
+            remotes.join(", ")
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------- layout
 
 /// Where one workspace's files live under a target directory.
@@ -477,6 +524,8 @@ pub fn run(ctx: &Ctx<'_>, to: Option<PathBuf>) -> Result<()> {
 
     let dir = absolute(&resolve_target(to, ctx.env)?)?;
     ensure_git_dir(&dir)?;
+    // Before anything is written, so an ambiguous target changes nothing.
+    let remote = push_remote(&dir)?;
     let target = dir.to_string_lossy().into_owned();
 
     let ops_dir = dir.join("ops");
@@ -552,18 +601,15 @@ pub fn run(ctx: &Ctx<'_>, to: Option<PathBuf>) -> Result<()> {
     }
 
     let mut pushed = false;
-    let mut remote: Option<String> = None;
-    if git_ok(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"])? {
-        let remotes = run_git(&dir, &["remote"])?;
-        if let Some(name) = remotes.lines().next() {
-            let branch = run_git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-            run_git(
-                &dir,
-                &["push", "--quiet", name, &format!("{branch}:{branch}")],
-            )?;
-            pushed = true;
-            remote = Some(name.to_string());
-        }
+    if let Some(name) = &remote
+        && git_ok(&dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?
+    {
+        let branch = run_git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        run_git(
+            &dir,
+            &["push", "--quiet", name, &format!("{branch}:{branch}")],
+        )?;
+        pushed = true;
     }
 
     store.backup_record(&target, through_seq)?;
@@ -579,7 +625,7 @@ pub fn run(ctx: &Ctx<'_>, to: Option<PathBuf>) -> Result<()> {
             "legacy_migrated": legacy_migrated,
             "committed": committed,
             "pushed": pushed,
-            "remote": remote,
+            "remote": remote.filter(|_| pushed),
             "warnings": warnings,
         }));
     } else {
@@ -742,7 +788,8 @@ pub fn restore(ctx: &Ctx<'_>, dir: &Path) -> Result<()> {
     };
 
     let ws_dir = workspace::resolve(ctx.workspace, ctx.env)?;
-    fs::create_dir_all(&ws_dir).with_context(|| format!("creating {}", ws_dir.display()))?;
+    // 0700, as `pm init` creates it (AGT-3120).
+    create_private_dirs(&ws_dir)?;
     let db_path = ws_dir.join(DB_FILE);
     if db_path.is_file() {
         return Err(CliError::error(format!(

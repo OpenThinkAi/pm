@@ -1789,7 +1789,8 @@ re-import skip project design docs (see that verb). The op is an additive
 
 The legacy markdown-vault reader (predates the op-log store and this
 `--json` contract): reads ticket files directly off disk. Flags: `pm
-ticket list` takes `--state <STATE>`, `--project <PROJECT>`.
+ticket list` takes `--state <STATE>`, `--project <PROJECT>`. Symbolic
+links below `<DIR>` are skipped with a warning on stderr (AGT-3120).
 
 **`--json` is accepted (it is a global flag) but silently ignored.**
 `legacy_ticket` (`crates/pm/src/main.rs`) never reads `ctx.json`; both
@@ -1831,7 +1832,9 @@ Flags: `--to <DIR>` (default: `backup.repo` in config.toml), `--restore
     into shards) and removes it in that run's commit.
 - `--json` (plain form): appends every op committed since this target's
   last backup, rewrites the config snapshot, commits, and pushes if the
-  target has a remote:
+  target has a remote. The remote is the one the target's branch tracks
+  (`branch.<name>.remote`), else `origin`, else the only one (AGT-3120);
+  anything else is exit `1` before anything is written:
   ```jsonc
   {
     "schema": 1,
@@ -1854,7 +1857,8 @@ Flags: `--to <DIR>` (default: `backup.repo` in config.toml), `--restore
   Reads either layout (when both a legacy file and shards exist, the
   legacy file wins: it is what an interrupted migration's shards were
   derived from). Exit `1` if the resolved `--workspace` is already an
-  initialized workspace (refuses to overwrite). Exit `3` if `DIR` has no
+  initialized workspace (refuses to overwrite). Directories it creates for
+  the workspace are `0700`. Exit `3` if `DIR` has no
   `ops/<prefix>.config.json`, or no ops file beside it.
 
 ### `pm backup status`
