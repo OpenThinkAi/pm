@@ -59,11 +59,10 @@ use crate::ops::{ErrorBody, OpRow, insert_ops};
 pub const HUB_ACTOR: &str = "hub";
 
 /// The largest ticket number the hub records or issues, and the largest
-/// `number_floor` it adopts (oaudit 2026-09-30): 2^53 - 1, the largest
-/// integer the views' JavaScript represents exactly. Far below `i64::MAX`,
-/// so `floor + 1` and every later allocation stay in range; a seeded
-/// number or floor above it is a 400, rather than a stuck seed.
-pub const MAX_NUMBER: i64 = (1 << 53) - 1;
+/// `number_floor` it adopts: [`pm_core::MAX_NUMBER`], as the `bigint` its
+/// columns hold. A seeded number or floor above it is a 400, rather than a
+/// stuck seed.
+pub const MAX_NUMBER: i64 = pm_core::MAX_NUMBER as i64;
 
 /// Why allocation failed.
 #[derive(Debug)]

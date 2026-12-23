@@ -489,6 +489,66 @@ fn restore_into(remote: &RemoteBackup) -> Sandbox {
     restored
 }
 
+/// AGT-3120: a backup holding values from before they were checked still
+/// restores. A marker that is no date is kept and gates nothing; a number
+/// out of range is left off, and the workspace can still number tickets.
+#[test]
+fn a_backup_with_unchecked_marker_and_number_values_still_restores() {
+    let sb = Sandbox::initialized();
+    assert_ok(&sb.pm(&["new", "--title", "first"]));
+    assert_ok(&sb.pm(&["new", "--title", "second"]));
+    assert_ok(&sb.pm(&["set", "AGT-1", "parked=2099-01-01"]));
+    let remote = RemoteBackup::new();
+    assert_ok(&sb.pm(&["backup", "--to", remote.work.to_str().unwrap()]));
+    let shard_dir = remote.work.join("ops/agt");
+    let mut edited = 0;
+    for shard in std::fs::read_dir(&shard_dir).unwrap() {
+        let shard = shard.unwrap().path();
+        let lines: Vec<String> = std::fs::read_to_string(&shard)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut op: Value = serde_json::from_str(line).unwrap();
+                if op["payload"]["field"] == "parked" {
+                    op["payload"]["value"]["until"] = "Forever".into();
+                    edited += 1;
+                }
+                if op["payload"]["field"] == "number" && op["payload"]["value"] == 2 {
+                    op["payload"]["value"] = i64::MAX.into();
+                    edited += 1;
+                }
+                op.to_string()
+            })
+            .collect();
+        std::fs::write(&shard, lines.join("\n") + "\n").unwrap();
+    }
+    assert_eq!(edited, 2);
+
+    let restored = Sandbox::new();
+    let ws = restored.ws_str();
+    let out = restored.run(
+        &[
+            "backup",
+            "--restore",
+            remote.work.to_str().unwrap(),
+            "--workspace",
+            ws,
+        ],
+        &[],
+    );
+    assert_ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("restored without its number"), "{stderr}");
+    assert_ok(&restored.pm(&["doctor", "--workspace", ws]));
+    let ready = json(&restored.pm(&["ready", "--workspace", ws, "--json"]));
+    assert!(ready.to_string().contains("first"), "not parked: {ready}");
+    assert_ok(&restored.pm(&["new", "--title", "third", "--workspace", ws]));
+    assert_eq!(
+        json(&restored.pm(&["show", "AGT-2", "--workspace", ws, "--json"]))["title"],
+        "third"
+    );
+}
+
 /// AGT-1378 AC1/AC3: a backup written before this ticket — one JSONL
 /// file, byte arrays, full doc text in the snapshot — still restores; and
 /// the first `pm backup` against it migrates it in place to shards

@@ -161,7 +161,7 @@ pub fn print_block(t: &Ticket) {
     }
     println!("markers:");
     for line in lines {
-        println!("  {}", crate::text::inline(&line));
+        println!("  {line}");
     }
 }
 
@@ -171,15 +171,29 @@ fn block_lines(t: &Ticket) -> Vec<String> {
         lines.push(format!("hold:        {}", describe_hold(hold)));
     }
     if let Some(nb) = &t.not_before {
-        lines.push(format!("not-before:  {}", nb.date));
+        lines.push(format!(
+            "not-before:  {}{}",
+            nb.date,
+            ignored(nb.is_valid())
+        ));
     }
     if let Some(parked) = &t.parked {
-        lines.push(format!("parked:      {}", parked.until));
+        lines.push(format!(
+            "parked:      {}{}",
+            parked.until,
+            ignored(parked.is_valid())
+        ));
     }
     for w in &t.waivers {
         lines.push(format!("waiver:      {}: {}", w.rule, w.reason));
     }
-    lines
+    // Synced text: no line may steer the terminal or fake another line.
+    lines.iter().map(|l| crate::text::inline(l)).collect()
+}
+
+/// Says a synced marker value is not a date, so it gates nothing (AGT-3120).
+fn ignored(valid: bool) -> &'static str {
+    if valid { "" } else { " (not a date; ignored)" }
 }
 
 pub(crate) fn describe_hold(hold: &Hold) -> String {
@@ -255,6 +269,23 @@ mod tests {
                 "not-before:  2026-10-01",
                 "parked:      forever",
                 "waiver:      R1: standalone",
+            ]
+        );
+
+        // AGT-3120: a synced value that is no date is cleaned and called out.
+        t.hold = None;
+        t.waivers.clear();
+        t.not_before = Some(NotBefore {
+            date: "\u{1b}[2J~\nhold: x".into(),
+        });
+        t.parked = Some(Parked {
+            until: "Forever".into(),
+        });
+        assert_eq!(
+            block_lines(&t),
+            [
+                "not-before:  [2J~ hold: x (not a date; ignored)",
+                "parked:      Forever (not a date; ignored)",
             ]
         );
     }

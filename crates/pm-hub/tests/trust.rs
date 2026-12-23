@@ -362,6 +362,17 @@ fn the_hub_actor_is_reserved_and_seeding_history_still_lands() {
     wait_for_health(&mut hub, port);
     let (studio, _, _) = mint(&url, "studio", &["--any"]);
     let (agent, _, _) = mint(&url, "agent", &["--actor", "claude:*"]);
+    let park = |entity: Ulid, wall_ms: u64, until: &str| {
+        Op::new(
+            Ulid::new(),
+            Hlc::new(wall_ms, 0),
+            ActorId::new("claude:x"),
+            entity,
+            Payload::FieldSet(FieldSet::Parked(Some(pm_core::Parked {
+                until: until.into(),
+            }))),
+        )
+    };
 
     // Seed mode: an unrestricted token uploads years-old history by many
     // actors — including a previous hub's number op (a reseed).
@@ -380,6 +391,10 @@ fn the_hub_actor_is_reserved_and_seeding_history_still_lands() {
     let (status, body) = push(port, &studio, &history.iter().collect::<Vec<_>>());
     assert_eq!(status, 200, "{body}");
     assert_eq!(stored(&body), [true; 3]);
+    // AGT-3120: a marker value from before the rule does not stop a seed.
+    let old_park = park(a, 3_500, "Forever");
+    let (status, body) = push(port, &studio, &[&old_park]);
+    assert_eq!(status, 200, "{body}");
     // A bound token may not speak as the hub, even while seeding.
     let forged = label_as("hub", Hlc::new(4_000, 0));
     let (status, err) = push(port, &agent, &[&forged]);
@@ -453,6 +468,19 @@ fn the_hub_actor_is_reserved_and_seeding_history_still_lands() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["numbers"][0]["number"], 101);
     assert_eq!(body["numbers"][0]["op"]["actor"], "hub");
+
+    // AGT-3120: a new marker value must be a date. One the log already has
+    // is still acknowledged when it is pushed again.
+    let bad = park(b, recent() + 1, "Forever");
+    let (status, err) = push(port, &agent, &[&old_park, &bad]);
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"], "invalid_marker");
+    assert_eq!(err["index"], 1);
+    assert_eq!(err["op_id"], bad.op_id.to_string());
+    let good = park(b, recent() + 2, "2099-01-01");
+    let (status, body) = push(port, &agent, &[&old_park, &good]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(stored(&body), [false, true]);
 }
 
 #[test]

@@ -768,17 +768,11 @@ fn parse_op(index: usize, raw: &RawValue, now_ms: u64) -> Result<Parsed<'_>, Pus
         .map_err(|_| invalid(format!("hlc.wall_ms {} is out of range", op.hlc.wall_ms)))?;
     let role = match (&op.payload, numbers::number_value(&op)) {
         (Payload::TicketCreate(_), _) => Role::Create,
-        (_, Some(n)) => Role::Number(
-            i64::try_from(n)
-                .ok()
-                .filter(|n| (1..=numbers::MAX_NUMBER).contains(n))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "number {n} is out of range (1 to {})",
-                        numbers::MAX_NUMBER
-                    ))
-                })?,
-        ),
+        (_, Some(n)) => {
+            op.check_number().map_err(|e| invalid(e.to_string()))?;
+            // In range, so it fits.
+            Role::Number(n as i64)
+        }
         _ => Role::Other,
     };
     Ok(Parsed {
@@ -965,6 +959,18 @@ async fn push_batch(db: &Db, caller: &Authed, req: Request) -> Result<Pushed, Pu
         // Only fresh ops are stored, so only they must be the caller's
         // to author (AGT-1450).
         for p in &fresh {
+            // AGT-3120: a marker value that is no date. A seed is let
+            // through: it is a log that already holds the op, which could
+            // otherwise never move to a hub, and the value gates nothing
+            // (`pm_core::markers`).
+            if allocator.seeded {
+                pm_core::markers::check_op_markers(&p.op).map_err(|e| PushError::OpCheck {
+                    error: "invalid_marker",
+                    index: first_at[&p.op_id],
+                    op_id: Some(p.op_id.clone()),
+                    reason: e.to_string(),
+                })?;
+            }
             check_actor(caller, allocator.seeded, p, first_at[&p.op_id])?;
         }
         check_unique_stamps(&tx, workspace, &fresh, &first_at).await?;

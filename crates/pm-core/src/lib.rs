@@ -60,8 +60,8 @@ pub use hlc::{
     Clock, ClockError, Hlc, MAX_COUNTER, MAX_FUTURE_SKEW_MS, MAX_WALL_MS, Stamp, StampError,
 };
 pub use op::{
-    MAX_BODY_EDIT_BYTES, MAX_OP_PAYLOAD_BYTES, MAX_REDACT_TARGETS, OP_VERSION, Op, OpTooLarge,
-    Payload, REDACTED, RedactError,
+    MAX_BODY_EDIT_BYTES, MAX_NUMBER, MAX_OP_PAYLOAD_BYTES, MAX_REDACT_TARGETS, NumberError,
+    OP_VERSION, Op, OpTooLarge, Payload, REDACTED, RedactError,
 };
 pub use view::{ApplyError, BodyState, ClaimRejected, TicketView, apply, apply_persisted};
 
